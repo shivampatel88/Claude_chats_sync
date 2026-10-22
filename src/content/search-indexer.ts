@@ -338,10 +338,11 @@ export class IndexingQueue {
         return;
       }
 
+      // A hidden tab only stops its own chain. Marking the shared queue paused would
+      // also stop a visible claude.ai tab that is working through it; this tab picks
+      // the queue up again when it becomes visible (see the visibilitychange listener).
       if (document.hidden) {
-        cctLog(`Tab is hidden, pausing queue...`);
-        state.status = 'paused-tab-hidden';
-        await this.saveState(state);
+        cctLog(`Tab is hidden; leaving the queue to visible tabs`);
         return;
       }
 
@@ -651,7 +652,9 @@ window.__cctInternal.indexAccount = indexAccount;
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) {
     queue.loadState().then((state) => {
-      if (state && state.status === 'paused-tab-hidden') {
+      // 'paused-tab-hidden' is only written by earlier versions; hidden tabs now leave
+      // the queue 'running', so resume that too.
+      if (state && (state.status === 'running' || state.status === 'paused-tab-hidden')) {
         cctLog('Tab became visible, resuming queue...');
         queue.resume();
       }

@@ -210,9 +210,7 @@
           return;
         }
         if (document.hidden) {
-          cctLog(`Tab is hidden, pausing queue...`);
-          state.status = "paused-tab-hidden";
-          await this.saveState(state);
+          cctLog(`Tab is hidden; leaving the queue to visible tabs`);
           return;
         }
         if (!this.semanticApiKey && window.getSemanticSettings) {
@@ -454,7 +452,7 @@
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) {
       queue.loadState().then((state) => {
-        if (state && state.status === "paused-tab-hidden") {
+        if (state && (state.status === "running" || state.status === "paused-tab-hidden")) {
           cctLog("Tab became visible, resuming queue...");
           queue.resume();
         }
