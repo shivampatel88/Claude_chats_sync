@@ -97,7 +97,8 @@ let syncInProgress = false;
 const syncQueue = [];
 const VAULT_RECOVERY_KEY = "vaultSwapRecoveryJournal";
 
-// Fail-safe startup recovery: if the SW crashed mid-swap, restore original cookies immediately.
+// Fail-safe startup recovery for journals written by versions ≤6.4 (which swapped the
+// cookie jar during vault sync): if the SW crashed mid-swap, restore original cookies.
 async function recoverInterruptedVaultSwap() {
   if (!self.CctVault) return;
   try {
@@ -225,6 +226,53 @@ async function clearLoginHintRule() {
 
 // Clear any stale login_hint rule left from a previous session.
 clearLoginHintRule();
+
+// ─── declarativeNetRequest: per-request cookie for background vault sync ─────
+// VAULT_SYNC_ACCOUNT must call Claude's API as a *different* account than the one
+// the browser is logged into. Swapping the shared cookie jar made every open
+// claude.ai tab briefly act as that account (mis-attributed scrapes, deleted
+// chats). Instead, this session rule sets the Cookie header only on requests the
+// service worker itself makes (no tab), so the browser's session is never touched.
+const VAULT_COOKIE_RULE_ID = 1002;
+
+function claudeCookieHeader(cookies) {
+  const nowSec = Date.now() / 1000;
+  return cookies
+    .filter((c) => c.domain === "claude.ai" || c.domain === ".claude.ai")
+    .filter((c) => typeof c.expirationDate !== "number" || c.expirationDate > nowSec)
+    .map((c) => `${c.name}=${c.value}`)
+    .join("; ");
+}
+
+async function setVaultCookieRule(cookieHeader) {
+  await chrome.declarativeNetRequest.updateSessionRules({
+    removeRuleIds: [VAULT_COOKIE_RULE_ID],
+    addRules: [
+      {
+        id: VAULT_COOKIE_RULE_ID,
+        priority: 1,
+        action: {
+          type: "modifyHeaders",
+          requestHeaders: [{ header: "cookie", operation: "set", value: cookieHeader }],
+        },
+        condition: {
+          requestDomains: ["claude.ai"],
+          initiatorDomains: [chrome.runtime.id],
+          tabIds: [chrome.tabs.TAB_ID_NONE],
+        },
+      },
+    ],
+  });
+}
+
+function clearVaultCookieRule() {
+  return chrome.declarativeNetRequest
+    .updateSessionRules({ removeRuleIds: [VAULT_COOKIE_RULE_ID] })
+    .catch((err) => bgWarn("⚠️ clearVaultCookieRule error:", err && err.message));
+}
+
+// A worker killed mid-sync would leave the rule installed until browser restart.
+clearVaultCookieRule();
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   // Validate sender
@@ -382,31 +430,24 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
       const activeAccountId = data.currentAccountId;
       const isAlreadyActive = Boolean(activeAccountId && activeAccountId === targetAccountId);
-      // Snapshot current browser cookies before swapping (only needed if swapping)
-      const activeCookies = isAlreadyActive ? [] : await self.CctVault.getActiveClaudeCookies();
+      // Already-active account: the browser's own cookies are right. Otherwise send the
+      // vaulted cookies via the DNR rule and keep the browser's cookie jar out of it.
+      const credentials = isAlreadyActive ? "include" : "omit";
 
       let targetOrgId = targetSession.orgId;
       let newChatsCount = 0;
 
       try {
         if (!isAlreadyActive) {
-          await chrome.storage.local.set({
-            [VAULT_RECOVERY_KEY]: {
-              activeAccountId,
-              activeCookies,
-              startedAt: Date.now(),
-            },
-          });
-          // 1. Transient Swap: inject target account's cookies into the cookie jar
-          await self.CctVault.clearClaudeCookies();
-          await self.CctVault.injectCookies(targetSession.cookies);
+          // 1. Attach the target account's cookies to this worker's requests only
+          await setVaultCookieRule(claudeCookieHeader(targetSession.cookies));
         }
 
         // 2. Resolve organization UUID if missing
         if (!targetOrgId) {
           try {
             const orgRes = await fetchWithTimeout("https://claude.ai/api/organizations", {
-              credentials: "include",
+              credentials,
               headers: { Accept: "application/json" },
             });
             if (orgRes.status === 401 || orgRes.status === 403) {
@@ -441,7 +482,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         // 3. Fetch conversations from Claude REST API
         const convRes = await fetchWithTimeout(
           `https://claude.ai/api/organizations/${targetOrgId}/chat_conversations?limit=100`,
-          { credentials: "include", headers: { Accept: "application/json" } }
+          { credentials, headers: { Accept: "application/json" } }
         );
 
         if (convRes.status === 401 || convRes.status === 403) {
@@ -527,20 +568,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         sendResponse({ ok: false, error: syncErr && syncErr.message ? syncErr.message : String(syncErr) });
       } finally {
         if (!isAlreadyActive) {
-          // 5. Unconditional Restoration: ALWAYS restore the original active account's cookies!
-          try {
-            await self.CctVault.clearClaudeCookies();
-            if (activeCookies.length > 0) {
-              await self.CctVault.injectCookies(activeCookies);
-            }
-            if (activeAccountId) {
-              await chrome.storage.local.set({ currentAccountId: activeAccountId });
-            }
-            await chrome.storage.local.remove([VAULT_RECOVERY_KEY]);
-            bgLog("🔄 Restored original active session cookies.");
-          } catch (restoreErr) {
-            bgWarn("Error restoring active session cookies in finally block:", restoreErr);
-          }
+          // 5. Stop attaching the target account's cookies
+          await clearVaultCookieRule();
         }
       }
     });
