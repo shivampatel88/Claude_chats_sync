@@ -21,7 +21,7 @@
       "run_at": "document_idle"
     },
     {
-      "matches": ["https://accounts.google.com/o/oauth2/*", "https://accounts.google.com/signin/*"],
+      "matches": ["https://accounts.google.com/o/oauth2/*", "https://accounts.google.com/signin/*", "https://accounts.google.com/v3/signin/*"],
       "js": ["shared/google-account-helper.js"],
       "run_at": "document_idle"
     }
