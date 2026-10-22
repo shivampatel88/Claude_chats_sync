@@ -678,7 +678,7 @@ async function updateVaultStatusUI(account) {
     text.textContent = "No saved session";
     const badge = document.createElement("span");
     badge.className = "acct-item-badge";
-    badge.style.background = "rgba(255,255,255,0.06)";
+    badge.style.background = "rgb(var(--ink) / 0.06)";
     badge.style.color = "var(--muted)";
     badge.textContent = "Needs Login";
     statusLabel.append(text, badge);
@@ -2227,10 +2227,10 @@ function bindEvents() {
             toast.textContent = msg;
             toast.style.cssText = [
               "position:fixed", "bottom:12px", "left:50%", "transform:translateX(-50%)",
-              "background:rgba(30,31,33,0.95)", "color:#f6f2ea", "padding:8px 16px",
-              "border-radius:8px", "font-size:12px", "font-weight:600",
-              "border:1px solid rgba(255,255,255,0.15)", "z-index:9999",
-              "pointer-events:none", "box-shadow:0 4px 20px rgba(0,0,0,0.5)"
+              "background:var(--glass-solid)", "color:var(--text)", "padding:8px 16px",
+              "border-radius:10px", "font-size:12px", "font-weight:600",
+              "border:1px solid var(--line-strong)", "z-index:9999",
+              "pointer-events:none", "box-shadow:var(--shadow-pop)"
             ].join(";");
             document.body.appendChild(toast);
             setTimeout(() => toast.remove(), 2000);

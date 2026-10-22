@@ -3,7 +3,7 @@
   "name": "Claude Chat Sync",
   "version": "6.4.0",
   "description": "Track and sync visible Claude.ai chats across your Chrome profiles.",
-  "permissions": ["storage", "unlimitedStorage", "cookies", "declarativeNetRequest"],
+  "permissions": ["activeTab", "storage", "unlimitedStorage", "cookies", "declarativeNetRequest"],
   "host_permissions": [
     "https://claude.ai/*",
     "https://anthropic.com/*",

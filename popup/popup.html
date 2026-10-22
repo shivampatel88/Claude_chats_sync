@@ -5,8 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Claude Chat Tracker</title>
   <link rel="stylesheet" href="popup.css">
+  <script src="glass.js"></script>
 </head>
 <body>
+  <div class="glass-backdrop" aria-hidden="true"><canvas id="glassCanvas"></canvas></div>
   <header class="topbar">
     <div class="brand">
       <h1>Claude Chats <span id="devModeBadge" class="dev-badge" style="display:none">DEV</span></h1>
@@ -240,7 +242,7 @@
       <div class="modal-body">Are you sure you want to clear all tracked Claude chats? This action cannot be undone.</div>
       <div class="modal-actions">
         <button id="cancelClearBtn" class="ghost-button">Cancel</button>
-        <button id="confirmClearBtn" class="text-button danger-button" style="background: rgba(238, 124, 118, 0.15);">Confirm</button>
+        <button id="confirmClearBtn" class="text-button danger-button" style="background: color-mix(in oklch, var(--danger) 15%, transparent);">Confirm</button>
       </div>
     </div>
   </div>
