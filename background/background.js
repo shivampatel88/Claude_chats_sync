@@ -736,7 +736,7 @@ async function processQueue() {
 
     for (const item of batch) {
       if (typeof item.resolve === "function") {
-        item.resolve({ ok: true, prunedCount, cutoffDays: 90 });
+        item.resolve({ ok: true, prunedCount });
       }
     }
   } catch (err) {
@@ -772,31 +772,12 @@ async function doSyncWrite(accounts, chats, deletedAccounts) {
       filteredAccounts[accId] = acc;
     }
   }
-  let filteredChats = {};
+  const filteredChats = {};
   for (const [storageId, chat] of Object.entries(chats || {})) {
     if (!isAccountDeleted(chat.accountId, deletedAccounts)) {
       filteredChats[storageId] = chat;
     }
   }
-
-  // Check sync bytes in use
-  let prunedCount = 0;
-  try {
-    const bytesInUse = await chrome.storage.sync.getBytesInUse(null);
-    const total = chrome.storage.sync.QUOTA_BYTES || 102400;
-    if (bytesInUse > total * 0.85) {
-      const cutoff = Date.now() - 90 * 24 * 60 * 60 * 1000;
-      const prunedChats = {};
-      for (const [storageId, chat] of Object.entries(filteredChats)) {
-        if ((chat.lastSeen || 0) > cutoff) {
-          prunedChats[storageId] = chat;
-        } else {
-          prunedCount++;
-        }
-      }
-      filteredChats = prunedChats;
-    }
-  } catch (_) {}
 
   // Sanitise accounts: keep only the known fields to prevent old-version field bloat
   // from accumulating across sync cycles and eventually overflowing the 8192-byte key limit.
@@ -812,20 +793,35 @@ async function doSyncWrite(accounts, chats, deletedAccounts) {
     };
   }
 
-  const chunks = makeChatChunks(filteredChats);
-  const payload = {
-    [SYNC_KEYS.accounts]: sanitisedAccounts,
-    [SYNC_KEYS.deletedAccounts]: deletedAccounts,
-    [SYNC_KEYS.meta]: {
-      chatChunkCount: chunks.length,
-      updatedAt: Date.now(),
-      version: 2,
-    },
-  };
+  // chrome.storage.sync holds ~100 KB in total. Keep the most recently seen chats and
+  // leave out the oldest until the whole payload fits (with headroom). Otherwise one
+  // oversized write failed every sync after it, since each retry merged the same chats in.
+  const budget = (chrome.storage.sync.QUOTA_BYTES || 102400) * 0.9;
+  let keptChats = Object.values(filteredChats).sort((a, b) => (b.lastSeen || 0) - (a.lastSeen || 0));
+  let chunks;
+  let payload;
+  for (;;) {
+    chunks = makeChatChunks(keptChats);
+    payload = {
+      [SYNC_KEYS.accounts]: sanitisedAccounts,
+      [SYNC_KEYS.deletedAccounts]: deletedAccounts,
+      [SYNC_KEYS.meta]: {
+        chatChunkCount: chunks.length,
+        updatedAt: Date.now(),
+        version: 2,
+      },
+    };
+    chunks.forEach((chunk, index) => {
+      payload[`${SYNC_KEYS.chatPrefix}${index}`] = chunk;
+    });
 
-  chunks.forEach((chunk, index) => {
-    payload[`${SYNC_KEYS.chatPrefix}${index}`] = chunk;
-  });
+    const bytes = Object.entries(payload).reduce((sum, [key, value]) => sum + utf8ByteLength(value, key), 0);
+    if (bytes <= budget || keptChats.length === 0) break;
+    // Drop the oldest in proportion to the overshoot (at least one), then re-measure.
+    const overshoot = Math.max(1, Math.ceil((keptChats.length * (bytes - budget)) / bytes));
+    keptChats = keptChats.slice(0, keptChats.length - overshoot);
+  }
+  const prunedCount = Object.keys(filteredChats).length - keptChats.length;
 
   // Pre-write guard: validate no single key exceeds Chrome's 8192-byte per-item limit.
   // If a value is too large, we split chat chunks further or skip the oversized key.
@@ -872,9 +868,9 @@ async function doSyncWrite(accounts, chats, deletedAccounts) {
     }
   }
 
-  await chrome.storage.sync.set(safePayload);
-
-  // Remove stale chunk keys (including any _a/_b split keys not in safePayload)
+  // Remove stale chunk keys (including any _a/_b split keys not in safePayload) before
+  // writing: the quota counts everything stored, so leftover chunks from a larger
+  // previous write could push this one over.
   const maxIdx = Math.max(previousChunkCount, chunks.length);
   const staleKeys = [];
   for (let i = 0; i < maxIdx; i++) {
@@ -888,6 +884,8 @@ async function doSyncWrite(accounts, chats, deletedAccounts) {
   if (staleKeys.length > 0) {
     await chrome.storage.sync.remove(staleKeys);
   }
+
+  await chrome.storage.sync.set(safePayload);
 
   return prunedCount;
 }
