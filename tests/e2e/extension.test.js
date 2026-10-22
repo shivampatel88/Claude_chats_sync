@@ -50,6 +50,24 @@ const SYNC_WINDOW_MS = 4000;
 const CONTENT_DELAY_MS = 1000; // slow chat-content responses so two indexing tabs overlap
 const TAB_SYNC_INTERVAL_MS = 30000; // MIN_SYNC_INTERVAL_MS in content-script.js
 const DEBUG = Boolean(process.env.CCT_E2E_DEBUG);
+const EXTENSION_NAME = JSON.parse(fs.readFileSync(path.join(EXT_DIR, "manifest.json"), "utf8")).name;
+const PAGE_SIZE = 2; // the fake caps conversation pages well below the requested limit
+const API_KEY = "test-gemini-key";
+
+// Deterministic stand-in for a Gemini embedding of `text` (768 floats, many decimals).
+function fakeEmbedding(text) {
+  let seed = 0;
+  for (const ch of text) seed = (seed * 31 + ch.charCodeAt(0)) >>> 0;
+  return Array.from({ length: 768 }, () => {
+    seed = (seed * 1103515245 + 12345) >>> 0;
+    return (seed / 2 ** 32 - 0.5) * 0.2;
+  });
+}
+const cosine = (a, b) => {
+  let dot = 0, na = 0, nb = 0;
+  for (let i = 0; i < a.length; i++) { dot += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i]; }
+  return dot / Math.sqrt(na * nb);
+};
 
 // A also belongs to a team org. Its personal org is the default and is the one claude.ai
 // is showing (lastActiveOrg), so the team org must not be mistaken for the account.
@@ -95,6 +113,7 @@ function startFakeClaude(tmp) {
   const log = [];
   const server = https.createServer({ key: fs.readFileSync(key), cert: fs.readFileSync(cert) }, async (req, res) => {
     if ((req.headers.host || "").startsWith("accounts.google.com")) return fakeGoogle(req, res, log);
+    if ((req.headers.host || "").startsWith("generativelanguage.googleapis.com")) return fakeGemini(req, res, log);
 
     const who = sessionOf(req);
     const url = new URL(req.url, "https://claude.ai");
@@ -121,8 +140,12 @@ function startFakeClaude(tmp) {
       if (who && conv[1] === ACCOUNTS[who].teamOrg) return json(200, []); // the team org has no chats
       const owner = Object.keys(ACCOUNTS).find((k) => ACCOUNTS[k].org === conv[1]);
       if (!who || who !== owner) return json(403, {});
-      if (who === "B") await sleep(SYNC_WINDOW_MS);
-      return json(200, apiChats(who).map(([uuid, name]) => ({ uuid, name, updated_at: new Date().toISOString() })));
+      // Paged like Claude's API, with a smaller server-side page size than the limit asked for.
+      const offset = Number(url.searchParams.get("offset") || 0);
+      if (who === "B" && offset === 0) await sleep(SYNC_WINDOW_MS);
+      const pageSize = Math.min(Number(url.searchParams.get("limit") || PAGE_SIZE), PAGE_SIZE);
+      const page = apiChats(who).slice(offset, offset + pageSize);
+      return json(200, page.map(([uuid, name]) => ({ uuid, name, updated_at: new Date().toISOString() })));
     }
     const content = url.pathname.match(/^\/api\/organizations\/([^/]+)\/chat_conversations\/([^/]+)$/);
     if (content) {
@@ -161,6 +184,18 @@ function fakeGoogle(req, res, log) {
     <button>Cancel</button>`);
 }
 
+// Gemini embedContent: returns fakeEmbedding(text) and logs what it embedded.
+function fakeGemini(req, res, log) {
+  let body = "";
+  req.on("data", (chunk) => (body += chunk));
+  req.on("end", () => {
+    const text = JSON.parse(body || "{}").content?.parts?.[0]?.text || "";
+    log.push({ at: Date.now(), gemini: text, key: req.headers["x-goog-api-key"] });
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ embedding: { values: fakeEmbedding(text) } }));
+  });
+}
+
 // ─── Minimal CDP client ─────────────────────────────────────────────────────
 
 async function cdpConnect(wsUrl) {
@@ -171,8 +206,10 @@ async function cdpConnect(wsUrl) {
   });
   let seq = 0;
   const pending = new Map();
+  const events = [];
   ws.addEventListener("message", (ev) => {
     const msg = JSON.parse(ev.data);
+    if (msg.method) events.push(msg);
     if (pending.has(msg.id)) {
       pending.get(msg.id)(msg);
       pending.delete(msg.id);
@@ -184,12 +221,19 @@ async function cdpConnect(wsUrl) {
       pending.set(id, (msg) => (msg.error ? reject(new Error(`${method}: ${msg.error.message}`)) : resolve(msg.result)));
       ws.send(JSON.stringify({ id, method, params }));
     });
-  const evaluate = async (expression) => {
-    const r = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
+  const evaluate = async (expression, contextId) => {
+    const r = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true, ...(contextId ? { contextId } : {}) });
     if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text);
     return r.result.value;
   };
-  return { send, evaluate, close: () => ws.close() };
+  // The content script's isolated world in this page (what a content script can reach).
+  const contentScriptContext = async () => {
+    await send("Runtime.enable");
+    const created = events.filter((e) => e.method === "Runtime.executionContextCreated").map((e) => e.params.context);
+    const ctx = created.reverse().find((c) => c.auxData && c.auxData.type === "isolated" && c.name === EXTENSION_NAME);
+    return ctx && ctx.id;
+  };
+  return { send, evaluate, contentScriptContext, close: () => ws.close() };
 }
 
 const devtools = (p, init) => fetch(`http://127.0.0.1:${DEBUG_PORT}${p}`, init).then((r) => r.json());
@@ -219,7 +263,7 @@ async function run() {
     `--remote-debugging-port=${DEBUG_PORT}`,
     `--user-data-dir=${path.join(tmp, "profile")}`,
     `--load-extension=${EXT_DIR}`,
-    `--host-resolver-rules=MAP claude.ai 127.0.0.1:${SERVER_PORT}, MAP accounts.google.com 127.0.0.1:${SERVER_PORT}`,
+    `--host-resolver-rules=MAP claude.ai 127.0.0.1:${SERVER_PORT}, MAP accounts.google.com 127.0.0.1:${SERVER_PORT}, MAP generativelanguage.googleapis.com 127.0.0.1:${SERVER_PORT}`,
     "--ignore-certificate-errors",
     "--no-first-run",
     // Keep every test window visible; headless otherwise sometimes marks one occluded.
@@ -247,8 +291,15 @@ async function run() {
       cookies: [
         { name: "sessionKey", value: ACCOUNTS.A.session, domain: ".claude.ai", path: "/", secure: true, httpOnly: true },
         { name: "lastActiveOrg", value: ACCOUNTS.A.org, domain: ".claude.ai", path: "/", secure: true },
+        // Other Anthropic sites' sessions, which switching Claude accounts must not touch.
+        { name: "consoleSession", value: "console-1", domain: "console.anthropic.com", path: "/", secure: true, httpOnly: true },
+        { name: "ajs_anonymous_id", value: "anon-1", domain: ".anthropic.com", path: "/", secure: true },
       ],
     });
+    const anthropicCookies = async () => {
+      const { cookies } = await browserCdp.send("Storage.getCookies");
+      return cookies.filter((c) => c.domain.endsWith("anthropic.com")).map((c) => `${c.name}=${c.value}`).sort();
+    };
     const jarSession = async () => {
       const { cookies } = await browserCdp.send("Storage.getCookies");
       return (cookies.find((c) => c.name === "sessionKey" && c.domain.endsWith("claude.ai")) || {}).value;
@@ -276,9 +327,7 @@ async function run() {
     ).catch(() => false);
     const trackedAs = await swCdp.evaluate(`chrome.storage.local.get("currentAccountId").then(d => d.currentAccountId)`);
     check("the tab tracks the org claude.ai is showing (lastActiveOrg), not another org", storedA && trackedAs === accA, `tracked as ${trackedAs}, expected ${accA}`);
-    const vaultedA = await waitFor("A's session in the vault", () =>
-      swCdp.evaluate(`chrome.storage.local.get("sessionVault").then(d => !!(d.sessionVault || {})["${accA}"])`),
-    ).catch(() => false);
+    const vaultedA = await waitFor("A's session in the vault", () => swCdp.evaluate(`self.CctVault.hasSavedSession("${accA}")`)).catch(() => false);
     check("the vault saves the logged-in account's session", vaultedA, "no sessionVault entry for A");
 
     // A second claude.ai window, also logged in as A. Its first scrape syncs at once;
@@ -368,12 +417,43 @@ async function run() {
     check("re-syncing B keeps the stored sidebar position", seeded && seeded.sidebarOrder === SEEDED_ORDER, `sidebarOrder=${seeded && seeded.sidebarOrder}`);
     check("re-syncing B still updates the title", seeded && seeded.title === CHATS.B[0][1], `title=${seeded && seeded.title}`);
 
+    // ── Saved sessions are out of content scripts' reach ──
+    const csContext = await tab2Cdp.contentScriptContext();
+    const sessionsSeenByContentScript = csContext
+      ? await tab2Cdp.evaluate(`chrome.storage.local.get(null).then((all) => {
+          const text = JSON.stringify(all);
+          return ["${ACCOUNTS.A.session}", "${ACCOUNTS.B.session}"].filter((value) => text.includes(value));
+        })`, csContext)
+      : null;
+    check("content scripts can't read saved session cookies", Array.isArray(sessionsSeenByContentScript) && sessionsSeenByContentScript.length === 0, `context=${csContext} saw=${JSON.stringify(sessionsSeenByContentScript)}`);
+    check("the vault still holds B's session", await swCdp.evaluate(`self.CctVault.hasSavedSession("${accB}")`), "B's session is missing");
+
+    // ── A failure before VAULT_SYNC's main work must still answer the popup ──
+    const simulated = await swCdp.evaluate(`(() => {
+      const area = chrome.storage.local;
+      const original = area.get;
+      area.get = function (keys, ...rest) {
+        const names = typeof keys === "string" ? [keys] : Array.isArray(keys) ? keys : [];
+        if (!names.includes("sessionVault")) return original.call(this, keys, ...rest);
+        area.get = original; // one-shot
+        return Promise.reject(new Error("storage unavailable"));
+      };
+      return area.get !== original;
+    })()`);
+    const failedSync = await popupCdp.evaluate(`Promise.race([
+      chrome.runtime.sendMessage({ type: "VAULT_SYNC_ACCOUNT", targetAccountId: "${accB}" }),
+      new Promise((resolve) => setTimeout(() => resolve("no response after 8 s"), 8000)),
+    ])`);
+    check("a vault-sync failure still answers the popup", simulated && failedSync && failedSync.ok === false, `simulated=${simulated} response=${JSON.stringify(failedSync)}`);
+
     // ── Indexing started in one window and resumed in the other ──
     // (the popup's maybeResumeQueue sends CCT_RESUME_INDEXING to the active Claude tab)
+    // With semantic search on, so each chat is also embedded (via the fake Gemini).
+    await swCdp.evaluate(`chrome.storage.local.set({ semanticSettings: { enabled: true, apiKey: "${API_KEY}" } })`);
     const indexStartedAt = Date.now();
     const claudeTabs = await popupCdp.evaluate(`chrome.tabs.query({ url: "https://claude.ai/*" }).then(async (tabs) => {
       window.__claudeTabIds = tabs.map((t) => t.id);
-      await chrome.tabs.sendMessage(tabs[0].id, { type: "CCT_INDEX_ACCOUNT", accountId: "${accA}", orgId: null, apiKey: null });
+      await chrome.tabs.sendMessage(tabs[0].id, { type: "CCT_INDEX_ACCOUNT", accountId: "${accA}", orgId: null, apiKey: "${API_KEY}" });
       return tabs.length;
     })`);
     await waitFor("indexing to start", () => swCdp.evaluate(`chrome.storage.local.get("indexingQueue").then(d => d.indexingQueue && d.indexingQueue.status === "running")`)).catch(() => null);
@@ -395,6 +475,18 @@ async function run() {
     check("each chat's content fetched once across both tabs", aIds.every((id) => fetchesPerChat[id] === 1), `${JSON.stringify(fetchesPerChat)} queue=${JSON.stringify(queueEnd)} hidden=${JSON.stringify(tabsHidden)}`);
     check("search index has every chat", aIds.every((id) => indexed.includes(`${accA}:${id}`)), JSON.stringify(indexed));
     check("indexing stays paced across tabs (≥2 s between fetches)", fetchGaps.length > 0 && Math.min(...fetchGaps) >= 2000, JSON.stringify(fetchGaps));
+
+    const storedEmbeddings = await swCdp.evaluate(`chrome.storage.local.get("embeddingIndex_${accA}")
+      .then((d) => Object.entries(d["embeddingIndex_${accA}"] || {}).map(([sid, value]) => [sid, JSON.stringify(value).length]))`);
+    const decoded = await popupCdp.evaluate(`window.getAllEmbeddingsForAccount("${accA}")`);
+    const similarities = aIds.map((id) => {
+      const title = apiChats("A").find(([chatId]) => chatId === id)[1];
+      const vector = decoded[`${accA}:${id}`];
+      return vector ? Number(cosine(vector, fakeEmbedding(`About ${title} Notes on ${title}`)).toFixed(5)) : 0;
+    });
+    check("every indexed chat got an embedding", aIds.every((id) => storedEmbeddings.some(([sid]) => sid === `${accA}:${id}`)), JSON.stringify(storedEmbeddings));
+    check("embeddings are stored compactly (≤ 1.2 KB each)", storedEmbeddings.length > 0 && storedEmbeddings.every(([, size]) => size <= 1200), JSON.stringify(storedEmbeddings));
+    check("stored embeddings keep their direction (cosine ≥ 0.999)", similarities.every((s) => s >= 0.999), JSON.stringify(similarities));
 
     // By now the second window's pending sync has fired.
     const untilTabSync = tab2SyncedAt + TAB_SYNC_INTERVAL_MS + 3000 - Date.now();
@@ -432,6 +524,13 @@ async function run() {
     check("Claude's Google sign-in gets login_hint for B", claude.loginHint === ACCOUNTS.B.email, `login_hint=${claude.loginHint}`);
     check("Claude's Google sign-in is auto-continued", claude.approved, "Continue was not clicked");
 
+    // ── Switching accounts through the vault only touches Claude's cookies ──
+    const restored = await popupCdp.evaluate(`restoreSessionViaSw("${accB}")`);
+    const jarAfterSwitch = await jarSession();
+    const anthropicAfterSwitch = await anthropicCookies();
+    check("vault switch to B logs the browser into B", restored && restored.ok && jarAfterSwitch === ACCOUNTS.B.session, `${JSON.stringify(restored)} sessionKey=${jarAfterSwitch}`);
+    check("vault switch leaves other Anthropic sites' cookies alone", JSON.stringify(anthropicAfterSwitch) === JSON.stringify(["ajs_anonymous_id=anon-1", "consoleSession=console-1"]), JSON.stringify(anthropicAfterSwitch));
+
     // ── More chats than chrome.storage.sync can hold ──
     // 800 chats, all seen within the last 90 days, with 200-character titles: ~2.5× the
     // 100 KB sync quota. Sent as one SYNC_DATA, as a tab or the popup would.
@@ -459,6 +558,22 @@ async function run() {
     check("sync storage stays within its quota", quotaState.bytes <= quotaState.quota, `${quotaState.bytes} of ${quotaState.quota} bytes`);
     check("the most recently seen chats are the ones kept", quotaState.ids.includes("quota-0000") && !quotaState.ids.includes(`quota-${String(QUOTA_CHATS - 1).padStart(4, "0")}`), `${quotaState.ids.filter((id) => id.startsWith("quota-")).length} quota chats kept`);
     check("the next sync succeeds too", nextSync && nextSync.ok, JSON.stringify(nextSync));
+
+    // ── "Clear tracked data" ──
+    const TOMBSTONED = "acc_org_deleted000000000";
+    await swCdp.evaluate(`chrome.storage.sync.get("syncDeletedAccounts").then((d) => chrome.storage.sync.set({
+      syncDeletedAccounts: { ...(d.syncDeletedAccounts || {}), ${TOMBSTONED}: { accountId: "${TOMBSTONED}", deletedAt: Date.now() } } }))`);
+    // A sync is still on its way to the worker when the user confirms the clear.
+    const inFlightSync = quotaSync(QUOTA_CHATS);
+    await popupCdp.evaluate(`document.getElementById("confirmClearBtn").click(); true`);
+    await inFlightSync;
+    await sleep(3000);
+    const afterClear = await swCdp.evaluate(`chrome.storage.sync.get(null).then((all) => ({
+      quotaChats: Object.entries(all).filter(([key]) => key.startsWith("syncChats_")).flatMap(([, rows]) => rows).filter((row) => String(row.c).startsWith("quota-")).length,
+      tombstone: !!(all.syncDeletedAccounts || {}).${TOMBSTONED},
+    }))`);
+    check("clearing data isn't undone by a sync already on its way", afterClear.quotaChats === 0, `${afterClear.quotaChats} cleared chats came back`);
+    check("clearing data keeps account-deletion tombstones", afterClear.tombstone, "tombstone removed, so deleted accounts can come back from other profiles");
 
     [browserCdp, swCdp, tabCdp, tab2Cdp, popupCdp].forEach((c) => c.close());
   } catch (err) {
