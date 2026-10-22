@@ -8,8 +8,9 @@
 // (popup.html and content_scripts in manifest.json).
 //
 // When devMode is OFF (default — all users):
-//   - console.log/warn/info/debug/group/groupEnd are replaced with no-ops
-//     in this JS context, silencing all other scripts automatically.
+//   - console.log/info/debug/group/groupEnd are replaced with no-ops
+//     in this JS context, silencing all other scripts automatically
+//     (warn and error stay on).
 //   - All dev-only UI elements (export diag button, account stats, etc.) stay hidden.
 //
 // When devMode is ON (for the owner/dev):
@@ -32,7 +33,6 @@
   // ── Original console methods cache ─────────────────────────────────────────
   const _origConsole = {
     log: console.log,
-    warn: console.warn,
     info: console.info,
     debug: console.debug,
     group: console.group,
@@ -41,10 +41,10 @@
 
   // ── Console silencer ─────────────────────────────────────────────────────
   // Replaces console output methods with no-ops for this entire JS context.
+  // console.warn and console.error stay on, so real problems still reach bug reports.
   function _silenceLogs() {
     const noop = function () {};
     console.log   = noop;
-    console.warn  = noop;
     console.info  = noop;
     console.debug = noop;
     console.group    = noop;
@@ -53,7 +53,6 @@
 
   function _restoreLogs() {
     console.log      = _origConsole.log;
-    console.warn     = _origConsole.warn;
     console.info     = _origConsole.info;
     console.debug    = _origConsole.debug;
     console.group    = _origConsole.group;

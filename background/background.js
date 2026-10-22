@@ -112,12 +112,13 @@ function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
 }
 
 // Structured logging for the background service worker (visible in chrome://extensions → service worker)
-// bgLog/bgWarn are silenced when developer mode is OFF (devMode key not set in chrome.storage.local).
+// bgLog is silenced when developer mode is OFF (devMode key not set in chrome.storage.local);
+// bgWarn always reports, so real problems show up in bug reports.
 // Toggle dev mode by clicking the popup title 5 times.
 const BGT = "[CCT-BG]";
 const _noop = () => {};
 let bgLog  = _noop;
-let bgWarn = _noop;
+const bgWarn = (...a) => console.warn(BGT, ...a);
 
 // Default to silent; enable logging only when devMode is confirmed true.
 (async () => {
@@ -125,7 +126,6 @@ let bgWarn = _noop;
     const result = await chrome.storage.local.get(["devMode"]);
     if (result.devMode) {
       bgLog  = (...a) => console.log(BGT, ...a);
-      bgWarn = (...a) => console.warn(BGT, ...a);
     }
   } catch (_) {}
 })();
@@ -133,7 +133,6 @@ let bgWarn = _noop;
 chrome.storage.onChanged.addListener((changes, areaName) => {
   if (areaName === "local" && changes.devMode) {
     bgLog  = changes.devMode.newValue ? (...a) => console.log(BGT, ...a) : _noop;
-    bgWarn = changes.devMode.newValue ? (...a) => console.warn(BGT, ...a) : _noop;
   }
 });
 
