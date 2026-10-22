@@ -22,6 +22,33 @@ const LEGACY_STORAGE_KEY = 'searchIndex';
 const LEGACY_EMBEDDING_KEY = 'embeddingIndex';
 const SEMANTIC_SETTINGS_KEY = 'semanticSettings';
 
+// ─── Embedding encoding ────────────────────────────────────────────
+// Embeddings are stored as int8 (scaled to the vector's largest component) in base64:
+// ~1 KB per chat instead of ~14 KB of JSON floats. Cosine similarity — the only thing
+// they're used for — ignores the scale, and 8 bits per component keeps it within ~0.1%.
+// Vectors saved by earlier versions are plain number arrays and still decode.
+type StoredEmbedding = string | number[];
+
+function encodeEmbedding(vector: number[]): string {
+  const max = vector.reduce((m, v) => Math.max(m, Math.abs(v)), 0) || 1;
+  const bytes = new Uint8Array(Int8Array.from(vector, (v) => Math.round((v / max) * 127)).buffer);
+  let binary = '';
+  for (const b of bytes) binary += String.fromCharCode(b);
+  return 'i8:' + btoa(binary);
+}
+
+function decodeEmbedding(stored: StoredEmbedding): number[] {
+  if (Array.isArray(stored)) return stored;
+  const binary = atob(stored.slice(3));
+  return Array.from(new Int8Array(Uint8Array.from(binary, (c) => c.charCodeAt(0)).buffer));
+}
+
+function decodeInto(all: Record<string, number[]>, index: Record<string, StoredEmbedding>, keep = (_k: string) => true): void {
+  for (const [k, v] of Object.entries(index)) {
+    if (keep(k)) all[k] = decodeEmbedding(v);
+  }
+}
+
 // ─── READ helpers ──────────────────────────────────────────────────
 
 export async function getAllIndexedEntries(): Promise<Record<string, ChatContentRecord>> {
@@ -57,13 +84,13 @@ export async function getAllEmbeddings(): Promise<Record<string, number[]>> {
 
       // Step 1: legacy
       if (items[LEGACY_EMBEDDING_KEY] && typeof items[LEGACY_EMBEDDING_KEY] === 'object') {
-        Object.assign(all, items[LEGACY_EMBEDDING_KEY]);
+        decodeInto(all, items[LEGACY_EMBEDDING_KEY] as Record<string, StoredEmbedding>);
       }
 
       // Step 2: per‑account
       for (const [key, value] of Object.entries(items)) {
         if (key.startsWith(EMBEDDING_KEY_PREFIX) && typeof value === 'object') {
-          Object.assign(all, value);
+          decodeInto(all, value as Record<string, StoredEmbedding>);
         }
       }
 
@@ -89,14 +116,12 @@ export async function getAllEmbeddingsForAccount(accountId: string): Promise<Rec
       // Legacy entries that belong to this account (identified by storageId prefix)
       if (items[LEGACY_EMBEDDING_KEY] && typeof items[LEGACY_EMBEDDING_KEY] === 'object') {
         const prefix = `${accountId}:`;
-        for (const [k, v] of Object.entries(items[LEGACY_EMBEDDING_KEY] as Record<string, number[]>)) {
-          if (k.startsWith(prefix)) all[k] = v;
-        }
+        decodeInto(all, items[LEGACY_EMBEDDING_KEY] as Record<string, StoredEmbedding>, (k) => k.startsWith(prefix));
       }
 
       // Per‑account key takes precedence
       if (items[accountKey] && typeof items[accountKey] === 'object') {
-        Object.assign(all, items[accountKey]);
+        decodeInto(all, items[accountKey] as Record<string, StoredEmbedding>);
       }
 
       resolve(all);
@@ -443,11 +468,15 @@ export async function putEmbedding(storageId: string, vector: number[]): Promise
   
   return new Promise((resolve, reject) => {
     chrome.storage.local.get(accountKey, (result) => {
-      const index: Record<string, number[]> =
+      const index: Record<string, StoredEmbedding> =
         (result[accountKey] && typeof result[accountKey] === 'object')
-          ? (result[accountKey] as Record<string, number[]>)
+          ? (result[accountKey] as Record<string, StoredEmbedding>)
           : {};
-      index[storageId] = vector;
+      // The whole blob is rewritten anyway, so shrink any vectors from earlier versions too.
+      for (const [k, v] of Object.entries(index)) {
+        if (Array.isArray(v)) index[k] = encodeEmbedding(v);
+      }
+      index[storageId] = encodeEmbedding(vector);
       chrome.storage.local.set({ [accountKey]: index }, () => {
         if (chrome.runtime.lastError) {
           reject(new Error(chrome.runtime.lastError.message));

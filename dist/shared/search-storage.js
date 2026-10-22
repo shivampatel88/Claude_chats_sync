@@ -5,6 +5,23 @@
   const LEGACY_STORAGE_KEY = "searchIndex";
   const LEGACY_EMBEDDING_KEY = "embeddingIndex";
   const SEMANTIC_SETTINGS_KEY = "semanticSettings";
+  function encodeEmbedding(vector) {
+    const max = vector.reduce((m, v) => Math.max(m, Math.abs(v)), 0) || 1;
+    const bytes = new Uint8Array(Int8Array.from(vector, (v) => Math.round(v / max * 127)).buffer);
+    let binary = "";
+    for (const b of bytes) binary += String.fromCharCode(b);
+    return "i8:" + btoa(binary);
+  }
+  function decodeEmbedding(stored) {
+    if (Array.isArray(stored)) return stored;
+    const binary = atob(stored.slice(3));
+    return Array.from(new Int8Array(Uint8Array.from(binary, (c) => c.charCodeAt(0)).buffer));
+  }
+  function decodeInto(all, index, keep = (_k) => true) {
+    for (const [k, v] of Object.entries(index)) {
+      if (keep(k)) all[k] = decodeEmbedding(v);
+    }
+  }
   async function getAllIndexedEntries() {
     return new Promise((resolve) => {
       chrome.storage.local.get(null, (items) => {
@@ -30,11 +47,11 @@
       chrome.storage.local.get(null, (items) => {
         const all = {};
         if (items[LEGACY_EMBEDDING_KEY] && typeof items[LEGACY_EMBEDDING_KEY] === "object") {
-          Object.assign(all, items[LEGACY_EMBEDDING_KEY]);
+          decodeInto(all, items[LEGACY_EMBEDDING_KEY]);
         }
         for (const [key, value] of Object.entries(items)) {
           if (key.startsWith(EMBEDDING_KEY_PREFIX) && typeof value === "object") {
-            Object.assign(all, value);
+            decodeInto(all, value);
           }
         }
         resolve(all);
@@ -51,12 +68,10 @@
         const all = {};
         if (items[LEGACY_EMBEDDING_KEY] && typeof items[LEGACY_EMBEDDING_KEY] === "object") {
           const prefix = `${accountId}:`;
-          for (const [k, v] of Object.entries(items[LEGACY_EMBEDDING_KEY])) {
-            if (k.startsWith(prefix)) all[k] = v;
-          }
+          decodeInto(all, items[LEGACY_EMBEDDING_KEY], (k) => k.startsWith(prefix));
         }
         if (items[accountKey] && typeof items[accountKey] === "object") {
-          Object.assign(all, items[accountKey]);
+          decodeInto(all, items[accountKey]);
         }
         resolve(all);
       });
@@ -320,7 +335,10 @@
     return new Promise((resolve, reject) => {
       chrome.storage.local.get(accountKey, (result) => {
         const index = result[accountKey] && typeof result[accountKey] === "object" ? result[accountKey] : {};
-        index[storageId] = vector;
+        for (const [k, v] of Object.entries(index)) {
+          if (Array.isArray(v)) index[k] = encodeEmbedding(v);
+        }
+        index[storageId] = encodeEmbedding(vector);
         chrome.storage.local.set({ [accountKey]: index }, () => {
           if (chrome.runtime.lastError) {
             reject(new Error(chrome.runtime.lastError.message));
