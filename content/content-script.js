@@ -1863,7 +1863,6 @@
 
     const snapshot = makeSnapshot(account.accountId, chats);
     if (snapshot === lastSnapshot) return;
-    lastSnapshot = snapshot;
 
     // RC-5 fix: abort if a logout/login occurred during the async chain above.
     // cachedOrgId could have been reset to null (logout) or to a new orgId (re-login)
@@ -1878,6 +1877,9 @@
       );
       return;
     }
+    // Record the snapshot only once it is actually saved; recording it before the
+    // abort above made every later identical scrape skip, so chats were never stored.
+    lastSnapshot = snapshot;
 
     await saveScrape(account, chats);
   }
