@@ -1,8 +1,18 @@
-// End-to-end test: background vault sync must not hijack the browser's Claude session.
+// End-to-end tests: account isolation and storage concurrency.
 //
 // Loads the real unpacked extension into headless Chromium and resolves claude.ai to
 // a local fake Claude server that answers as account A or B based on the Cookie
-// header it actually receives. Scenario:
+// header it actually receives.
+//
+// Concurrent writers (two claude.ai windows, the popup, the service worker):
+//   - A tab's sync is scheduled with the data it just scraped and fires ~30 s later.
+//     Renaming the account in the popup before it fires must survive it.
+//   - Re-syncing B in the background must keep fields the extension already stored
+//     for B's chats (firstSeen, sidebar position).
+//   - Indexing started in one tab and resumed in another must fetch each chat once,
+//     store every chat in the search index, and stay paced across both tabs.
+//
+// Background vault sync must not hijack the browser's Claude session:
 //
 //   1. A claude.ai tab is logged in as A; B's session sits in the vault.
 //   2. The popup asks the service worker to VAULT_SYNC_ACCOUNT B. The fake server
@@ -17,7 +27,7 @@
 // returns to claude.ai must get login_hint and be auto-continued; one that returns
 // to another site must get neither.
 //
-// Usage: node tests/e2e/session-isolation.test.js [--ext <extension dir>]
+// Usage: node tests/e2e/extension.test.js [--ext <extension dir>]
 //        CCT_E2E_DEBUG=1 also turns on the extension's dev-mode logs and streams the console.
 // Needs Node 22+, openssl on PATH, and Edge/Chromium (override with CHROME_PATH).
 // Branded Google Chrome 137+ ignores --load-extension, so Edge is the default.
@@ -37,6 +47,8 @@ const EXT_DIR = path.resolve(extArg > -1 ? process.argv[extArg + 1] : ROOT);
 const SERVER_PORT = 8443;
 const DEBUG_PORT = 9339;
 const SYNC_WINDOW_MS = 4000;
+const CONTENT_DELAY_MS = 1000; // slow chat-content responses so two indexing tabs overlap
+const TAB_SYNC_INTERVAL_MS = 30000; // MIN_SYNC_INTERVAL_MS in content-script.js
 const DEBUG = Boolean(process.env.CCT_E2E_DEBUG);
 
 const ACCOUNTS = {
@@ -47,6 +59,9 @@ const CHATS = {
   A: [["a0000000-0000-4000-8000-000000000001", "Alpha plan"], ["a0000000-0000-4000-8000-000000000002", "Alpha notes"]],
   B: [["b0000000-0000-4000-8000-000000000001", "Bravo budget"], ["b0000000-0000-4000-8000-000000000002", "Bravo trip"], ["b0000000-0000-4000-8000-000000000003", "Bravo recipe"]],
 };
+// In A's conversation list but not yet in the sidebar; the test adds it to one tab's DOM.
+const A_EXTRA = ["a0000000-0000-4000-8000-000000000003", "Alpha extra"];
+const apiChats = (who) => (who === "A" ? [...CHATS.A, A_EXTRA] : CHATS[who]);
 // Same derivation as content-script.js / session-vault.js.
 const accountIdOf = (org) => `acc_org_${org.replace(/[^a-z0-9]/gi, "").slice(0, 16)}`;
 
@@ -102,7 +117,16 @@ function startFakeClaude(tmp) {
       const owner = Object.keys(ACCOUNTS).find((k) => ACCOUNTS[k].org === conv[1]);
       if (!who || who !== owner) return json(403, {});
       if (who === "B") await sleep(SYNC_WINDOW_MS);
-      return json(200, CHATS[who].map(([uuid, name]) => ({ uuid, name, updated_at: new Date().toISOString() })));
+      return json(200, apiChats(who).map(([uuid, name]) => ({ uuid, name, updated_at: new Date().toISOString() })));
+    }
+    const content = url.pathname.match(/^\/api\/organizations\/([^/]+)\/chat_conversations\/([^/]+)$/);
+    if (content) {
+      const owner = Object.keys(ACCOUNTS).find((k) => ACCOUNTS[k].org === content[1]);
+      if (!who || who !== owner) return json(403, {});
+      await sleep(CONTENT_DELAY_MS);
+      const title = (apiChats(who).find(([id]) => id === content[2]) || [])[1];
+      if (!title) return json(404, {});
+      return json(200, { chat_messages: [{ sender: "human", text: `About ${title}` }, { sender: "assistant", text: `Notes on ${title}` }] });
     }
     if (url.pathname.startsWith("/api/")) return json(404, {});
 
@@ -193,6 +217,9 @@ async function run() {
     `--host-resolver-rules=MAP claude.ai 127.0.0.1:${SERVER_PORT}, MAP accounts.google.com 127.0.0.1:${SERVER_PORT}`,
     "--ignore-certificate-errors",
     "--no-first-run",
+    // Keep every test window visible; headless otherwise sometimes marks one occluded.
+    "--disable-backgrounding-occluded-windows",
+    "--disable-features=CalculateNativeWinOcclusion",
     ...(DEBUG ? ["--enable-logging=stderr", "--v=0"] : []),
     "about:blank",
   ], { stdio: ["ignore", "ignore", DEBUG ? "pipe" : "ignore"] });
@@ -243,6 +270,48 @@ async function run() {
       swCdp.evaluate(`chrome.storage.local.get(["accounts","chats"]).then(d => !!(d.accounts && d.accounts["${accA}"]) && Object.keys(d.chats || {}).length >= ${CHATS.A.length})`),
     );
 
+    // A second claude.ai window, also logged in as A. Its first scrape syncs at once;
+    // its next sync is throttled to TAB_SYNC_INTERVAL_MS after that.
+    const tab2OpenedAt = Date.now();
+    const { targetId: tab2Id } = await browserCdp.send("Target.createTarget", { url: "https://claude.ai/", newWindow: true });
+    const tab2Target = await waitFor("second claude.ai window", async () => (await devtools("/json/list")).find((t) => t.id === tab2Id));
+    const tab2Cdp = await cdpConnect(tab2Target.webSocketDebuggerUrl);
+    const tab2SyncedAt = await waitFor("second window's first sync", () =>
+      swCdp.evaluate(`chrome.storage.local.get("syncStatus").then(d => d.syncStatus && d.syncStatus.updatedAt > ${tab2OpenedAt} && d.syncStatus.updatedAt)`),
+    );
+
+    // Own window: a real popup doesn't hide the page under it, and hidden tabs don't scrape or index.
+    const { targetId: popupId } = await browserCdp.send("Target.createTarget", { url: `chrome-extension://${extId}/popup/popup.html`, newWindow: true });
+    const popup = await waitFor("popup page", async () => (await devtools("/json/list")).find((t) => t.id === popupId));
+    const popupCdp = await cdpConnect(popup.webSocketDebuggerUrl);
+    await waitFor("popup to load account A", () => popupCdp.evaluate(`typeof state !== "undefined" && !!state.accounts["${accA}"] && state.currentAccountId === "${accA}"`));
+
+    // ── Concurrent writers: a tab's pending sync vs. a rename in the popup ──
+    // The second window discovers a new chat, which schedules its next sync.
+    await tab2Cdp.evaluate(`document.querySelector("nav").insertAdjacentHTML("beforeend", '<a href="/chat/${A_EXTRA[0]}">${A_EXTRA[1]}</a>'); true`);
+    const extraStored = () => swCdp.evaluate(`chrome.storage.local.get("chats").then(d => !!(d.chats || {})["${accA}:${A_EXTRA[0]}"])`);
+    await waitFor("second window to store the new chat", extraStored).catch(() => null);
+    await sleep(3000); // the popup and the other window write meanwhile
+    check("a chat found by one window isn't lost to another writer", await extraStored(), "the new chat is no longer in local storage");
+    // Before that sync fires, rename A through the popup's own rename control.
+    await popupCdp.evaluate(`(() => {
+      document.getElementById("renameAccountBtn").click();
+      const input = document.getElementById("inlineEditInput");
+      input.value = "Work";
+      input.onkeydown({ key: "Enter" });
+      return true;
+    })()`);
+    await waitFor("rename to be stored", () => swCdp.evaluate(`chrome.storage.local.get("accounts").then(d => d.accounts["${accA}"].displayName === "Work")`));
+
+    // ── Re-syncing B must keep what is already stored for B's chats ──
+    const SEEDED_FIRST_SEEN = Date.UTC(2024, 0, 1);
+    const SEEDED_ORDER = 7;
+    const seededSid = `${accB}:${CHATS.B[0][0]}`;
+    await swCdp.evaluate(`chrome.storage.local.get("chats").then(d => chrome.storage.local.set({ chats: { ...d.chats, "${seededSid}": {
+      storageId: "${seededSid}", chatId: "${CHATS.B[0][0]}", accountId: "${accB}", title: "Old title",
+      url: "https://claude.ai/chat/${CHATS.B[0][0]}", firstSeen: ${SEEDED_FIRST_SEEN}, lastSeen: ${SEEDED_FIRST_SEEN},
+      sidebarOrder: ${SEEDED_ORDER}, orderSeenAt: Date.now(), sectionTimestamp: ${SEEDED_FIRST_SEEN} } } }))`);
+
     // Put B's session in the vault, as a previous switch to B would have.
     await swCdp.evaluate(`chrome.storage.local.get("sessionVault").then(d => {
       const vault = d.sessionVault || {};
@@ -258,9 +327,6 @@ async function run() {
     })`);
 
     // Trigger the sync from the popup, exactly as the Sync button does.
-    const popup = await devtools(`/json/new?chrome-extension://${extId}/popup/popup.html`, { method: "PUT" });
-    const popupCdp = await cdpConnect(popup.webSocketDebuggerUrl);
-    await waitFor("popup scripts", () => popupCdp.evaluate(`typeof chrome !== "undefined" && !!chrome.runtime`));
     const syncStartedAt = Date.now();
     await popupCdp.evaluate(`window.__syncResult = chrome.runtime.sendMessage({ type: "VAULT_SYNC_ACCOUNT", targetAccountId: "${accB}" }); true`);
 
@@ -285,6 +351,47 @@ async function run() {
     check("browser cookie jar is A after the sync", jarAfter === ACCOUNTS.A.session, `sessionKey=${jarAfter}`);
     check("B's chats stored under B", CHATS.B.every(([id]) => storedUnderB.includes(id)), `${storedUnderB.length} under B`);
     check("no B chat stored under another account", bChatsUnderOthers.length === 0, JSON.stringify(bChatsUnderOthers));
+
+    const seeded = await swCdp.evaluate(`chrome.storage.local.get("chats").then(d => d.chats["${seededSid}"])`);
+    check("re-syncing B keeps the stored firstSeen", seeded && seeded.firstSeen === SEEDED_FIRST_SEEN, `firstSeen=${seeded && seeded.firstSeen}`);
+    check("re-syncing B keeps the stored sidebar position", seeded && seeded.sidebarOrder === SEEDED_ORDER, `sidebarOrder=${seeded && seeded.sidebarOrder}`);
+    check("re-syncing B still updates the title", seeded && seeded.title === CHATS.B[0][1], `title=${seeded && seeded.title}`);
+
+    // ── Indexing started in one window and resumed in the other ──
+    // (the popup's maybeResumeQueue sends CCT_RESUME_INDEXING to the active Claude tab)
+    const indexStartedAt = Date.now();
+    const claudeTabs = await popupCdp.evaluate(`chrome.tabs.query({ url: "https://claude.ai/*" }).then(async (tabs) => {
+      window.__claudeTabIds = tabs.map((t) => t.id);
+      await chrome.tabs.sendMessage(tabs[0].id, { type: "CCT_INDEX_ACCOUNT", accountId: "${accA}", orgId: null, apiKey: null });
+      return tabs.length;
+    })`);
+    await waitFor("indexing to start", () => swCdp.evaluate(`chrome.storage.local.get("indexingQueue").then(d => d.indexingQueue && d.indexingQueue.status === "running")`));
+    await popupCdp.evaluate(`chrome.tabs.sendMessage(window.__claudeTabIds[1], { type: "CCT_RESUME_INDEXING" })`);
+    await waitFor("indexing to finish", () => swCdp.evaluate(`chrome.storage.local.get("indexingQueue").then(d => d.indexingQueue && d.indexingQueue.status === "complete")`), 60000).catch(() => null);
+
+    const contentFetches = log.filter((r) => r.at >= indexStartedAt && /\/chat_conversations\/[^/]+$/.test(r.path || ""));
+    const fetchesPerChat = {};
+    for (const r of contentFetches) {
+      const id = r.path.split("/").pop();
+      fetchesPerChat[id] = (fetchesPerChat[id] || 0) + 1;
+    }
+    const fetchGaps = contentFetches.slice(1).map((r, i) => r.at - contentFetches[i].at);
+    const indexed = await swCdp.evaluate(`chrome.storage.local.get("searchIndex_${accA}").then(d => Object.keys(d["searchIndex_${accA}"] || {}))`);
+    const queueEnd = await swCdp.evaluate(`chrome.storage.local.get("indexingQueue").then(({ indexingQueue: q }) => q && { status: q.status, pending: q.pendingChatIds.length, done: q.doneChatIds.length })`);
+    const tabsHidden = [await tabCdp.evaluate("document.hidden"), await tab2Cdp.evaluate("document.hidden")];
+    const aIds = apiChats("A").map(([id]) => id);
+    check(`indexing ran in two tabs`, claudeTabs === 2, `claude.ai tabs=${claudeTabs}`);
+    check("each chat's content fetched once across both tabs", aIds.every((id) => fetchesPerChat[id] === 1), `${JSON.stringify(fetchesPerChat)} queue=${JSON.stringify(queueEnd)} hidden=${JSON.stringify(tabsHidden)}`);
+    check("search index has every chat", aIds.every((id) => indexed.includes(`${accA}:${id}`)), JSON.stringify(indexed));
+    check("indexing stays paced across tabs (≥2 s between fetches)", fetchGaps.length > 0 && Math.min(...fetchGaps) >= 2000, JSON.stringify(fetchGaps));
+
+    // By now the second window's pending sync has fired.
+    const untilTabSync = tab2SyncedAt + TAB_SYNC_INTERVAL_MS + 3000 - Date.now();
+    if (untilTabSync > 0) await sleep(untilTabSync);
+    const renamed = await swCdp.evaluate(`Promise.all([chrome.storage.local.get("accounts"), chrome.storage.sync.get("syncAccounts")])
+      .then(([l, s]) => ({ local: l.accounts["${accA}"], synced: (s.syncAccounts || {})["${accA}"] }))`);
+    check("rename survives a tab's pending sync (local)", renamed.local && renamed.local.displayName === "Work" && renamed.local.autoDetectedName === false, JSON.stringify(renamed.local));
+    check("rename survives a tab's pending sync (sync storage)", renamed.synced && renamed.synced.displayName === "Work", JSON.stringify(renamed.synced));
 
     // ── Account switch to B: Google sign-in scoping ──
     await swCdp.evaluate(`chrome.storage.local.set({ pendingOpen: {
@@ -314,7 +421,7 @@ async function run() {
     check("Claude's Google sign-in gets login_hint for B", claude.loginHint === ACCOUNTS.B.email, `login_hint=${claude.loginHint}`);
     check("Claude's Google sign-in is auto-continued", claude.approved, "Continue was not clicked");
 
-    [browserCdp, swCdp, tabCdp, popupCdp].forEach((c) => c.close());
+    [browserCdp, swCdp, tabCdp, tab2Cdp, popupCdp].forEach((c) => c.close());
   } catch (err) {
     if (dumpState) err.message += `\nextension storage: ${await dumpState().catch((e) => e.message)}`;
     err.message += `\nfake claude.ai saw:\n${log.map((r) => `  ${r.from} ${r.path} as ${r.who}`).join("\n") || "  (no requests)"}`;

@@ -5,7 +5,7 @@
   "scripts": {
     "build": "node build.js",
     "test": "node --test \"tests/unit/*.test.js\"",
-    "test:e2e": "node tests/e2e/session-isolation.test.js"
+    "test:e2e": "node tests/e2e/extension.test.js"
   },
   "devDependencies": {
     "@types/chrome": "^0.2.0",
