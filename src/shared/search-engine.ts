@@ -230,7 +230,9 @@ export async function searchContentHybrid(
 
   // 3. Normalize BM25 scores to 0–1 to make them comparable with cosine similarity
   const rawScores = keywordResults.map((r) => r.score);
-  const maxKeywordScore = Math.max(...rawScores, 1); // guard against empty array
+  // Normalize by the actual top score. (A floor of 1 left every score below 1 un-normalized,
+  // under-weighting keyword hits against semantic ones.)
+  const maxKeywordScore = rawScores.length > 0 ? Math.max(...rawScores) : 1;
   const normalizedKeywordMap = new Map<string, number>();
   for (const r of keywordResults) {
     normalizedKeywordMap.set(r.storageId, r.score / maxKeywordScore);

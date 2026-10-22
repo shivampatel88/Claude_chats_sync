@@ -104,7 +104,7 @@
       return keywordResults;
     }
     const rawScores = keywordResults.map((r) => r.score);
-    const maxKeywordScore = Math.max(...rawScores, 1);
+    const maxKeywordScore = rawScores.length > 0 ? Math.max(...rawScores) : 1;
     const normalizedKeywordMap = /* @__PURE__ */ new Map();
     for (const r of keywordResults) {
       normalizedKeywordMap.set(r.storageId, r.score / maxKeywordScore);
