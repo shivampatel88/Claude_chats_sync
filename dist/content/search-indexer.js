@@ -385,7 +385,7 @@
         return;
       }
     }
-    const expectedAccountId = `acc_org_${orgId.replace(/[^a-z0-9]/gi, "").slice(0, 16)}`;
+    const expectedAccountId = accountIdForOrg(orgId);
     const targetAccountId = expectedAccountId;
     if (accountId !== "all" && accountId !== expectedAccountId) {
       cctLog(`Re-targeting indexAccount from ${accountId} to active tab account ${targetAccountId}`);

@@ -113,24 +113,6 @@ const STORAGE_KEYS = {
   searchMode: "searchMode",
 };
 
-const SYNC_KEYS = {
-  accounts: "syncAccounts",
-  meta: "syncMeta",
-  chatPrefix: "syncChats_",
-  deletedAccounts: "syncDeletedAccounts",
-};
-
-const ACCOUNT_COLORS = [
-  "#4A90D9",
-  "#D9784A",
-  "#45A878",
-  "#8D66CC",
-  "#C9A227",
-  "#2D9BA3",
-  "#C85C7A",
-  "#789A45",
-];
-
 let searchIndexHandle = null;
 let indexProgressPollTimer = null;
 
@@ -290,12 +272,6 @@ function currentAccountDisplay(account) {
   return shortAccountName(account);
 }
 
-function colorForAccount(accounts) {
-  return ACCOUNT_COLORS[
-    Object.keys(accounts || {}).length % ACCOUNT_COLORS.length
-  ];
-}
-
 function normalizeSearch(value) {
   return (value || "")
     .toString()
@@ -361,39 +337,6 @@ function compareChats(a, b) {
   const bLast = b.lastSeen || 0;
   if (aLast !== bLast) return bLast - aLast;
   return (a.title || "").localeCompare(b.title || "");
-}
-
-async function readSyncedData() {
-  const header = await syncGet([
-    SYNC_KEYS.accounts,
-    SYNC_KEYS.meta,
-    SYNC_KEYS.deletedAccounts,
-  ]);
-  const meta = header[SYNC_KEYS.meta] || {};
-  const chunkCount = Number(meta.chatChunkCount || 0);
-  const chunkKeys = [];
-  for (let i = 0; i < chunkCount; i++) {
-    chunkKeys.push(`${SYNC_KEYS.chatPrefix}${i}`);
-    chunkKeys.push(`${SYNC_KEYS.chatPrefix}${i}_a`);
-    chunkKeys.push(`${SYNC_KEYS.chatPrefix}${i}_b`);
-  }
-  const chunkData = chunkKeys.length > 0 ? await syncGet(chunkKeys) : {};
-  const chats = {};
-
-  for (const key of chunkKeys) {
-    const rows = Array.isArray(chunkData[key]) ? chunkData[key] : [];
-    for (const row of rows) {
-      const chat = expandChat(row);
-      if (chat.storageId) chats[chat.storageId] = chat;
-    }
-  }
-
-  return {
-    accounts: header[SYNC_KEYS.accounts] || {},
-    chats,
-    meta,
-    deletedAccounts: header[SYNC_KEYS.deletedAccounts] || {},
-  };
 }
 
 async function writeSyncedData(
@@ -1959,7 +1902,7 @@ async function reloadData() {
     try {
       const orgCookie = await chrome.cookies.get({ url: "https://claude.ai", name: "lastActiveOrg" });
       if (orgCookie && orgCookie.value) {
-        const canonicalActiveId = `acc_org_${orgCookie.value.replace(/[^a-z0-9]/gi, "").slice(0, 16)}`;
+        const canonicalActiveId = accountIdForOrg(orgCookie.value);
         if (state.accounts[canonicalActiveId] && state.currentAccountId !== canonicalActiveId) {
           state.currentAccountId = canonicalActiveId;
           await storageSet({ currentAccountId: canonicalActiveId });

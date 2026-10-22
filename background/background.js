@@ -14,13 +14,6 @@ importScripts("../shared/session-vault.js");
 // The queue keeps only the latest write request — stale ones are discarded
 // so that rapid scrapes don't pile up and we always converge to the latest state.
 
-const SYNC_KEYS = {
-  accounts: "syncAccounts",
-  meta: "syncMeta",
-  chatPrefix: "syncChats_",
-  deletedAccounts: "syncDeletedAccounts",
-};
-
 function mergeDeletedAccounts(base = {}, incoming = {}) {
   return { ...base, ...incoming };
 }
@@ -45,47 +38,6 @@ function gcTombstones(deletedAccounts = {}, accounts = {}, chats = {}) {
   }
 
   return cleaned;
-}
-
-async function readSyncedData() {
-  let header = {};
-  try {
-    header = await chrome.storage.sync.get([
-      SYNC_KEYS.accounts,
-      SYNC_KEYS.meta,
-      SYNC_KEYS.deletedAccounts,
-    ]);
-  } catch (_) {}
-  const meta = header[SYNC_KEYS.meta] || {};
-  const chunkCount = Number(meta.chatChunkCount || 0);
-  const chunkKeys = [];
-  for (let i = 0; i < chunkCount; i++) {
-    chunkKeys.push(`${SYNC_KEYS.chatPrefix}${i}`);
-    chunkKeys.push(`${SYNC_KEYS.chatPrefix}${i}_a`);
-    chunkKeys.push(`${SYNC_KEYS.chatPrefix}${i}_b`);
-  }
-  let chunkData = {};
-  if (chunkKeys.length > 0) {
-    try {
-      chunkData = await chrome.storage.sync.get(chunkKeys);
-    } catch (_) {}
-  }
-  const chats = {};
-
-  for (const key of chunkKeys) {
-    const rows = Array.isArray(chunkData[key]) ? chunkData[key] : [];
-    for (const row of rows) {
-      const chat = expandChat(row);
-      if (chat.storageId) chats[chat.storageId] = chat;
-    }
-  }
-
-  return {
-    accounts: header[SYNC_KEYS.accounts] || {},
-    chats,
-    meta,
-    deletedAccounts: header[SYNC_KEYS.deletedAccounts] || {},
-  };
 }
 
 // Phase 2: tryDecodeJwtEmail() and extractEmailFromCookies() deleted.

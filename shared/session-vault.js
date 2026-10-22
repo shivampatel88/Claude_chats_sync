@@ -206,7 +206,7 @@
     const resolvedOrgId = orgId || activeCookieOrgId;
     let targetAccountId = accountId;
     if (resolvedOrgId) {
-      const canonicalAccountId = `acc_org_${resolvedOrgId.replace(/[^a-z0-9]/gi, "").slice(0, 16)}`;
+      const canonicalAccountId = accountIdForOrg(resolvedOrgId);
       if (accountId.startsWith("acc_org_") && accountId !== canonicalAccountId) {
         vWarn(`Active browser session belongs to ${canonicalAccountId}, not ${accountId}; redirecting capture to canonical account.`);
         targetAccountId = canonicalAccountId;

@@ -1,5 +1,8 @@
 import type { ChatContentRecord } from '../shared/search-storage';
 
+// From shared/shared.js, loaded before this script in the same content-script world.
+declare function accountIdForOrg(orgId: string): string;
+
 // ─── Structured debug logging ──────────────────────────────────────
 const PREFIX = '[CCT-Search]';
 const cctLog = (...args: unknown[]): void => console.log(PREFIX, ...args);
@@ -560,7 +563,7 @@ export async function indexAccount(accountId: string, orgId: string, apiKey?: st
   }
 
   // Safety guard: determine canonical account ID for the active tab's organization.
-  const expectedAccountId = `acc_org_${orgId.replace(/[^a-z0-9]/gi, '').slice(0, 16)}`;
+  const expectedAccountId = accountIdForOrg(orgId);
   // Re-target to the active tab's account so indexing always proceeds for the logged-in session
   const targetAccountId = expectedAccountId;
   if (accountId !== 'all' && accountId !== expectedAccountId) {

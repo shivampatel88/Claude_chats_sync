@@ -10,24 +10,6 @@
     profileLocalId: "profileLocalId",
   };
 
-  const SYNC_KEYS = {
-    accounts: "syncAccounts",
-    meta: "syncMeta",
-    chatPrefix: "syncChats_",
-    deletedAccounts: "syncDeletedAccounts",
-  };
-
-  const ACCOUNT_COLORS = [
-    "#4A90D9",
-    "#D9784A",
-    "#45A878",
-    "#8D66CC",
-    "#C9A227",
-    "#2D9BA3",
-    "#C85C7A",
-    "#789A45",
-  ];
-
   const ACCOUNT_SELECTORS = [
     '[data-testid="user-menu-email"]',
     '[data-testid="account-email"]',
@@ -217,19 +199,6 @@
       if (isExtensionContextInvalidated(error)) {
         stopTracking();
         return;
-      }
-      throw error;
-    }
-  }
-
-  async function syncGet(keys) {
-    if (!hasSyncApi()) return {};
-    try {
-      return await chrome.storage.sync.get(keys);
-    } catch (error) {
-      if (isExtensionContextInvalidated(error)) {
-        stopTracking();
-        return {};
       }
       throw error;
     }
@@ -802,7 +771,7 @@
   async function resolveAccountIdentity(accountIdentity) {
     if (!cachedOrgId) return null; // defensive: should never happen after initProfileLocalId
 
-    const accountId = `acc_org_${cachedOrgId.replace(/[^a-z0-9]/gi, "").slice(0, 16)}`;
+    const accountId = accountIdForOrg(cachedOrgId);
     const email = (accountIdentity && accountIdentity.email) || cookieDetectedEmail || null;
     const validDisplayName =
       accountIdentity &&
@@ -919,7 +888,7 @@
       try {
         await fetchOrganizationId(); // sets cachedOrgId as a side effect
         if (cachedOrgId) {
-          const accountId = `acc_org_${cachedOrgId.replace(/[^a-z0-9]/gi, "").slice(0, 16)}`;
+          const accountId = accountIdForOrg(cachedOrgId);
           cctLog("✅ orgId confirmed:", cachedOrgId, "— accountId:", accountId);
 
           // Seed display email specifically for this account from storage
@@ -959,7 +928,7 @@
       }
 
       if (cachedOrgId) {
-        const activeAccountId = `acc_org_${cachedOrgId.replace(/[^a-z0-9]/gi, "").slice(0, 16)}`;
+        const activeAccountId = accountIdForOrg(cachedOrgId);
         
         // Immediately persist currentAccountId to storage so the popup knows the active account
         // without having to wait for a full DOM scrape
@@ -1011,39 +980,6 @@
   //   url       = "https://claude.ai/chat/" + chatId
   // Saves ~57 bytes per chat entry in chrome.storage.sync chunks.
   // st = sectionTimestamp: date-bucket timestamp scraped from Claude's sidebar section headers.
-
-  async function readSyncedData() {
-    const syncHeader = await syncGet([
-      SYNC_KEYS.accounts,
-      SYNC_KEYS.meta,
-      SYNC_KEYS.deletedAccounts,
-    ]);
-    const meta = syncHeader[SYNC_KEYS.meta] || {};
-    const chunkCount = Number(meta.chatChunkCount || 0);
-    const chunkKeys = [];
-    for (let i = 0; i < chunkCount; i++) {
-      chunkKeys.push(`${SYNC_KEYS.chatPrefix}${i}`);
-      chunkKeys.push(`${SYNC_KEYS.chatPrefix}${i}_a`);
-      chunkKeys.push(`${SYNC_KEYS.chatPrefix}${i}_b`);
-    }
-    const chunkData = chunkKeys.length > 0 ? await syncGet(chunkKeys) : {};
-    const chats = {};
-
-    for (const key of chunkKeys) {
-      const rows = Array.isArray(chunkData[key]) ? chunkData[key] : [];
-      for (const row of rows) {
-        const chat = expandChat(row);
-        if (chat.storageId) chats[chat.storageId] = chat;
-      }
-    }
-
-    return {
-      accounts: syncHeader[SYNC_KEYS.accounts] || {},
-      chats,
-      meta,
-      deletedAccounts: syncHeader[SYNC_KEYS.deletedAccounts] || {},
-    };
-  }
 
   // Reads local data when it runs, not when it was scheduled: a snapshot captured up to
   // MIN_SYNC_INTERVAL_MS earlier would overwrite renames and deletions made since.
@@ -1410,11 +1346,6 @@
       lastSyncAt = Date.now();
       syncMergedData();
     }, delay);
-  }
-
-  function colorForAccount(existingAccounts) {
-    const count = Object.keys(existingAccounts).length;
-    return ACCOUNT_COLORS[count % ACCOUNT_COLORS.length];
   }
 
   function normalizeChatHref(href) {
@@ -1804,7 +1735,7 @@
         // Try to restore display email from existing account details in storage
         const local = await storageGet([STORAGE_KEYS.accounts]);
         const localAccounts = local[STORAGE_KEYS.accounts] || {};
-        const accountId = `acc_org_${cachedOrgId.replace(/[^a-z0-9]/gi, "").slice(0, 16)}`;
+        const accountId = accountIdForOrg(cachedOrgId);
         const existingAccount = localAccounts[accountId];
         if (existingAccount && existingAccount.email) {
           cookieDetectedEmail = existingAccount.email;

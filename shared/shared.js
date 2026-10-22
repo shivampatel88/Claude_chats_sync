@@ -1,5 +1,34 @@
 "use strict";
 
+// chrome.storage.sync layout. The background worker is its only writer; the popup and
+// Claude tabs read it with readSyncedData.
+const SYNC_KEYS = {
+  accounts: "syncAccounts",
+  meta: "syncMeta",
+  chatPrefix: "syncChats_",
+  deletedAccounts: "syncDeletedAccounts",
+};
+
+const ACCOUNT_COLORS = [
+  "#4A90D9",
+  "#D9784A",
+  "#45A878",
+  "#8D66CC",
+  "#C9A227",
+  "#2D9BA3",
+  "#C85C7A",
+  "#789A45",
+];
+
+// A Claude account is identified by its organization (see pickActiveOrg).
+function accountIdForOrg(orgId) {
+  return `acc_org_${orgId.replace(/[^a-z0-9]/gi, "").slice(0, 16)}`;
+}
+
+function colorForAccount(accounts) {
+  return ACCOUNT_COLORS[Object.keys(accounts || {}).length % ACCOUNT_COLORS.length];
+}
+
 const MAX_SYNC_CHUNK_BYTES = 7000; // 8192-byte limit with 1192-byte safety margin
 const _utf8Encoder = new TextEncoder();
 
@@ -61,6 +90,34 @@ function makeChatChunks(chats) {
 
   if (current.length > 0) chunks.push(current);
   return chunks;
+}
+
+// Reads the synced accounts, chats (from their chunks) and deletion tombstones.
+// Read errors propagate: treating a failed read as "nothing synced" would let the
+// next write replace everything in sync storage with just the local data.
+async function readSyncedData(get = (keys) => chrome.storage.sync.get(keys)) {
+  const header = await get([SYNC_KEYS.accounts, SYNC_KEYS.meta, SYNC_KEYS.deletedAccounts]);
+  const meta = header[SYNC_KEYS.meta] || {};
+  const chunkCount = Number(meta.chatChunkCount || 0);
+  const chunkKeys = [];
+  for (let i = 0; i < chunkCount; i++) {
+    chunkKeys.push(`${SYNC_KEYS.chatPrefix}${i}`, `${SYNC_KEYS.chatPrefix}${i}_a`, `${SYNC_KEYS.chatPrefix}${i}_b`);
+  }
+  const chunkData = chunkKeys.length > 0 ? await get(chunkKeys) : {};
+  const chats = {};
+  for (const key of chunkKeys) {
+    const rows = Array.isArray(chunkData[key]) ? chunkData[key] : [];
+    for (const row of rows) {
+      const chat = expandChat(row);
+      if (chat.storageId) chats[chat.storageId] = chat;
+    }
+  }
+  return {
+    accounts: header[SYNC_KEYS.accounts] || {},
+    chats,
+    meta,
+    deletedAccounts: header[SYNC_KEYS.deletedAccounts] || {},
+  };
 }
 
 function stableStringify(obj) {
