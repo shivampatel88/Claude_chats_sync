@@ -204,6 +204,24 @@
     }
   }
 
+  // Local accounts / chats / deletedChatIds are written only by the background worker,
+  // which applies this tab's per-record changes (diffRecords) on top of the current value.
+  async function commitLocal(change) {
+    if (!hasStorageApi()) return;
+    try {
+      const response = await chrome.runtime.sendMessage({ type: "COMMIT_LOCAL", change });
+      if (!response || !response.ok) {
+        throw new Error((response && response.error) || "Local write failed");
+      }
+    } catch (error) {
+      if (isExtensionContextInvalidated(error)) {
+        stopTracking();
+        return;
+      }
+      throw error;
+    }
+  }
+
   async function syncGet(keys) {
     if (!hasSyncApi()) return {};
     try {
@@ -810,6 +828,7 @@
   async function migrateDoubledTitles() {
     try {
       const { chats = {} } = await storageGet([STORAGE_KEYS.chats]);
+      const chatsBefore = JSON.parse(JSON.stringify(chats));
       let dirty = false;
       for (const chat of Object.values(chats)) {
         const fixed = deduplicate(chat.title || "");
@@ -818,7 +837,7 @@
           dirty = true;
         }
       }
-      if (dirty) await storageSet({ chats });
+      if (dirty) await commitLocal({ chats: diffRecords(chatsBefore, chats) });
     } catch (_) {
       /* non-critical — silently skip if storage is unavailable */
     }
@@ -831,6 +850,8 @@
       const data = await storageGet([STORAGE_KEYS.accounts, STORAGE_KEYS.chats]);
       const accounts = data[STORAGE_KEYS.accounts] || {};
       const chats = data[STORAGE_KEYS.chats] || {};
+      const accountsBefore = { ...accounts };
+      const chatsBefore = { ...chats };
       let dirty = false;
 
       // Find all modern org accounts
@@ -863,7 +884,10 @@
       }
 
       if (dirty) {
-        await storageSet({ [STORAGE_KEYS.accounts]: accounts, [STORAGE_KEYS.chats]: chats });
+        await commitLocal({
+          accounts: diffRecords(accountsBefore, accounts),
+          chats: diffRecords(chatsBefore, chats),
+        });
         cctLog("✅ Migrated legacy accounts and purged pre-org duplicate chats.");
       }
     } catch (err) {
@@ -1021,15 +1045,21 @@
     };
   }
 
-  async function syncMergedData(localAccounts, localChats) {
+  // Reads local data when it runs, not when it was scheduled: a snapshot captured up to
+  // MIN_SYNC_INTERVAL_MS earlier would overwrite renames and deletions made since.
+  async function syncMergedData() {
     if (!hasSyncApi()) return;
 
     try {
       const synced = await readSyncedData();
       const localData = await storageGet([
+        STORAGE_KEYS.accounts,
+        STORAGE_KEYS.chats,
         "deletedChatIds",
         "deletedAccountIds",
       ]);
+      const localAccounts = localData[STORAGE_KEYS.accounts] || {};
+      const localChats = localData[STORAGE_KEYS.chats] || {};
       const deletedChatIds = localData.deletedChatIds || [];
       const deletedAccountIds = localData.deletedAccountIds || [];
 
@@ -1072,11 +1102,12 @@
           response.prunedCount > 0
             ? `Synced; ${response.prunedCount} older chats skipped from sync`
             : "Synced";
-        await storageSet({
-          accounts,
-          chats,
-          deletedChatIds: [],
-          syncStatus: { ok: true, updatedAt: Date.now(), message: msg },
+        await commitLocal({
+          accounts: diffRecords(localAccounts, accounts),
+          chats: diffRecords(localChats, chats),
+          // Only the deletions this sync carried; ones recorded meanwhile wait for the next.
+          deletedChatIds: { remove: deletedChatIds },
+          set: { syncStatus: { ok: true, updatedAt: Date.now(), message: msg } },
         });
       } else {
         throw new Error(
@@ -1216,12 +1247,11 @@
     if (!hasStorageApi()) return;
 
     const local = await storageGet([
-      STORAGE_KEYS.accounts,
       STORAGE_KEYS.chats,
       "deletedChatIds",
     ]);
-    const accounts = local[STORAGE_KEYS.accounts] || {};
     const chats = local[STORAGE_KEYS.chats] || {};
+    const chatsBefore = JSON.parse(JSON.stringify(chats));
     const deletedChatIds = local.deletedChatIds || [];
 
     const apiMap = new Map(apiChats.map((c) => [c.chatId, c]));
@@ -1324,9 +1354,12 @@
     );
 
     if (dirty) {
-      await storageSet({ chats, deletedChatIds });
+      await commitLocal({
+        chats: diffRecords(chatsBefore, chats),
+        deletedChatIds: { add: deletedChatIds },
+      });
       // Trigger a sync to push the updated state to chrome.storage.sync.
-      scheduleSync(accounts, chats);
+      scheduleSync();
       cctLog("💾 Local storage updated; sync scheduled.");
     } else {
       cctLog("💾 No changes — all timestamps already current");
@@ -1366,7 +1399,7 @@
   }
   // ─────────────────────────────────────────────────────────────────────────────
 
-  function scheduleSync(accounts, chats) {
+  function scheduleSync() {
     if (!hasSyncApi()) return;
 
     window.clearTimeout(syncTimer);
@@ -1376,7 +1409,7 @@
 
     syncTimer = window.setTimeout(() => {
       lastSyncAt = Date.now();
-      syncMergedData(accounts, chats);
+      syncMergedData();
     }, delay);
   }
 
@@ -1715,12 +1748,6 @@
     // Phase 2: lastKnownEmail write removed. Email is stored on the account object
     // (accounts[accountId].email) and /api/account fetches it fresh at init time.
     // A separate lastKnownEmail key is redundant and was never read for identity.
-    const storagePayload = {
-      accounts,
-      chats: existingChats,
-      [STORAGE_KEYS.currentAccountId]: accountId,
-    };
-
     const hasChanged =
       stableStringify(originalAccounts) !== stableStringify(accounts) ||
       stableStringify(originalChats) !== stableStringify(existingChats) ||
@@ -1730,7 +1757,11 @@
       cctLog(
         `💾 saveScrape writing storage: ${chats.length} chat(s) for account ${accountId}`,
       );
-      await storageSet(storagePayload);
+      await commitLocal({
+        accounts: diffRecords(originalAccounts, accounts),
+        chats: diffRecords(originalChats, existingChats),
+        set: { [STORAGE_KEYS.currentAccountId]: accountId },
+      });
       chrome.runtime.sendMessage({
         type: "VAULT_CAPTURE_SESSION",
         accountId,
@@ -1738,7 +1769,7 @@
         orgId: cachedOrgId,
       }).catch(() => {});
       // Phase 2: direct scheduleSync call.
-      scheduleSync(accounts, existingChats);
+      scheduleSync();
       scheduleApiSync(accountId);
     } else {
       cctLog("💾 saveScrape: no changes detected — storage write skipped");

@@ -8,6 +8,7 @@ if (typeof chrome === "undefined" || !chrome.storage) {
         if (msg && msg.type === "SYNC_DATA") {
           setTimeout(() => cb({ ok: true, prunedCount: 0 }), 100);
         }
+        return Promise.resolve({ ok: true });
       },
     },
     storage: {
@@ -183,6 +184,23 @@ function storageGet(keys) {
 
 function storageSet(values) {
   return chrome.storage.local.set(values);
+}
+
+// Local accounts / chats are written only by the background worker (COMMIT_LOCAL),
+// which applies per-record changes on top of whatever is stored by then. The popup's
+// changes are diffed against lastStored — what it last read or wrote — so edits made
+// elsewhere while the popup was open are not overwritten with its older copy.
+let lastStored = { accounts: {}, chats: {} };
+
+function rememberStored(accounts, chats) {
+  lastStored = JSON.parse(JSON.stringify({ accounts, chats }));
+}
+
+async function commitLocal(change) {
+  const response = await chrome.runtime.sendMessage({ type: "COMMIT_LOCAL", change });
+  if (!response || !response.ok) {
+    throw new Error((response && response.error) || "Local write failed");
+  }
 }
 
 function syncGet(keys) {
@@ -408,12 +426,14 @@ async function persistData({
   // does not fire reloadData() while this function is still executing.
   isSyncing = true;
   try {
-    await storageSet({
-      accounts,
-      chats,
-      currentAccountId,
-      allowedIndexingAccounts: state.allowedIndexingAccounts,
-      allAccountsIndexingEnabled: state.allAccountsIndexingEnabled,
+    await commitLocal({
+      accounts: diffRecords(lastStored.accounts, accounts),
+      chats: diffRecords(lastStored.chats, chats),
+      set: {
+        currentAccountId,
+        allowedIndexingAccounts: state.allowedIndexingAccounts,
+        allAccountsIndexingEnabled: state.allAccountsIndexingEnabled,
+      },
     });
 
     const synced = await readSyncedData();
@@ -447,12 +467,15 @@ async function persistData({
       updatedAt: Date.now(),
       message: msg,
     };
-    await storageSet({
-      accounts: mergedAccounts,
-      chats: mergedChats,
-      syncStatus: state.syncStatus,
-      allowedIndexingAccounts: state.allowedIndexingAccounts,
+    await commitLocal({
+      accounts: diffRecords(accounts, mergedAccounts),
+      chats: diffRecords(chats, mergedChats),
+      set: {
+        syncStatus: state.syncStatus,
+        allowedIndexingAccounts: state.allowedIndexingAccounts,
+      },
     });
+    rememberStored(mergedAccounts, mergedChats);
   } catch (error) {
     state.syncStatus = {
       ok: false,
@@ -2023,16 +2046,19 @@ async function reloadData() {
     // does not re-enter reloadData() while we are writing syncMeta.
     isSyncing = true;
     try {
-      await storageSet({
-        accounts,
-        chats,
-        currentAccountId: state.currentAccountId,
-        allowedIndexingAccounts: state.allowedIndexingAccounts,
+      await commitLocal({
+        accounts: diffRecords(local.accounts || {}, accounts),
+        chats: diffRecords(local.chats || {}, chats),
+        set: {
+          currentAccountId: state.currentAccountId,
+          allowedIndexingAccounts: state.allowedIndexingAccounts,
+        },
       });
     } finally {
       isSyncing = false;
     }
   }
+  rememberStored(accounts, chats);
 
   // Phase A Search Engine: build index
   if (window.buildSearchIndex) {
@@ -2440,11 +2466,12 @@ function bindEvents() {
 
       state.accounts = accounts;
       state.chats = chats;
-      await storageSet({
-        accounts,
-        chats,
-        currentAccountId: state.currentAccountId,
+      await commitLocal({
+        accounts: { remove: [account.accountId] },
+        chats: { remove: accountChats.map((chat) => chat.storageId) },
+        set: { currentAccountId: state.currentAccountId },
       });
+      rememberStored(accounts, chats);
 
       if (window.deleteChatContentForAccount) {
         await window.deleteChatContentForAccount(account.accountId);

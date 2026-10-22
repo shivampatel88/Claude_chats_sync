@@ -76,6 +76,42 @@ function stableStringify(obj) {
   );
 }
 
+// Per-record changes from `before` (what a writer read) to `after` (what it wants
+// stored). The background worker applies them on top of whatever is stored by then,
+// so a writer can't overwrite other writers' updates with a stale whole-object copy.
+function diffRecords(before = {}, after = {}) {
+  const change = { upsert: {}, update: {}, remove: [] };
+  for (const [id, record] of Object.entries(after)) {
+    const prev = before[id];
+    if (!prev) {
+      change.upsert[id] = record;
+      continue;
+    }
+    const fields = {};
+    for (const [key, value] of Object.entries(record)) {
+      if (stableStringify(value) !== stableStringify(prev[key])) fields[key] = value;
+    }
+    if (Object.keys(fields).length > 0) change.update[id] = fields;
+  }
+  for (const id of Object.keys(before)) {
+    if (!(id in after)) change.remove.push(id);
+  }
+  return change;
+}
+
+function applyRecordChange(current = {}, change = {}) {
+  const next = { ...current };
+  for (const id of change.remove || []) delete next[id];
+  for (const [id, record] of Object.entries(change.upsert || {})) {
+    next[id] = { ...next[id], ...record };
+  }
+  // A field update to a record another writer removed meanwhile stays removed.
+  for (const [id, fields] of Object.entries(change.update || {})) {
+    if (next[id]) next[id] = { ...next[id], ...fields };
+  }
+  return next;
+}
+
 function isAccountDeleted(
   accountId,
   deletedAccounts = {},

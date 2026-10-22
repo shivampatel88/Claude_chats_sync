@@ -4,6 +4,7 @@
   "description": "Track and sync visible Claude.ai chats across your Chrome profiles.",
   "scripts": {
     "build": "node build.js",
+    "test": "node --test \"tests/unit/*.test.js\"",
     "test:e2e": "node tests/e2e/session-isolation.test.js"
   },
   "devDependencies": {

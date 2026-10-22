@@ -93,6 +93,31 @@ async function readSyncedData() {
 // Email is fetched via /api/account in content-script.js for display metadata only.
 // The GET_ACCOUNT_EMAIL message handler has also been removed.
 
+// Single writer for the shared local `accounts` / `chats` / `deletedChatIds` keys.
+// Claude tabs, the popup and this worker each send the per-record changes they made
+// (see diffRecords in shared.js); they are applied one at a time on top of the
+// current stored value, so concurrent writers can't drop each other's updates.
+let localWriteMutex = Promise.resolve();
+
+function commitLocalChange({ accounts, chats, deletedChatIds, set } = {}) {
+  const apply = async () => {
+    const current = await chrome.storage.local.get(["accounts", "chats", "deletedChatIds"]);
+    const next = { ...(set || {}) };
+    if (accounts) next.accounts = applyRecordChange(current.accounts, accounts);
+    if (chats) next.chats = applyRecordChange(current.chats, chats);
+    if (deletedChatIds) {
+      const ids = new Set(current.deletedChatIds || []);
+      for (const id of deletedChatIds.add || []) ids.add(id);
+      for (const id of deletedChatIds.remove || []) ids.delete(id);
+      next.deletedChatIds = [...ids];
+    }
+    await chrome.storage.local.set(next);
+  };
+  const result = localWriteMutex.then(apply, apply);
+  localWriteMutex = result.catch(() => {});
+  return result;
+}
+
 let syncInProgress = false;
 const syncQueue = [];
 const VAULT_RECOVERY_KEY = "vaultSwapRecoveryJournal";
@@ -294,6 +319,15 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       return false;
     }
   }
+  // COMMIT_LOCAL: apply a writer's per-record changes to local accounts/chats
+  if (message.type === "COMMIT_LOCAL") {
+    commitLocalChange(message.change).then(
+      () => sendResponse({ ok: true }),
+      (err) => sendResponse({ ok: false, error: err && err.message ? err.message : String(err) }),
+    );
+    return true;
+  }
+
   // TOMBSTONE_ACCOUNT
   if (message.type === "TOMBSTONE_ACCOUNT") {
     const { accountId } = message;
