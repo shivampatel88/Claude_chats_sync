@@ -502,7 +502,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             if (orgRes.ok) {
               const orgData = await orgRes.json();
               const orgs = Array.isArray(orgData) ? orgData : orgData.organizations || [];
-              const org = orgs.find((o) => !o.is_default_org) || orgs[0];
+              const vaultedOrg = targetSession.cookies.find((c) => c.name === "lastActiveOrg");
+              const org = pickActiveOrg(orgs, vaultedOrg && vaultedOrg.value);
               if (org && (org.uuid || org.id)) {
                 targetOrgId = org.uuid || org.id;
                 targetSession.orgId = targetOrgId;

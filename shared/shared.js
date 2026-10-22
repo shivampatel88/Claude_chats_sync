@@ -76,6 +76,20 @@ function stableStringify(obj) {
   );
 }
 
+// The org whose chats claude.ai is showing is the one in its lastActiveOrg cookie, which
+// is also what the session vault checks against. Users in several orgs (e.g. personal +
+// team) would otherwise be tracked under an org other than the one in their sidebar.
+// Falls back to the first non-default org only if that cookie is missing or stale.
+function pickActiveOrg(orgs, lastActiveOrgId) {
+  const idOf = (org) => org.uuid || org.id;
+  return (
+    (lastActiveOrgId && orgs.find((org) => idOf(org) === lastActiveOrgId)) ||
+    orgs.find((org) => !org.is_default_org) ||
+    orgs[0] ||
+    null
+  );
+}
+
 // Per-record changes from `before` (what a writer read) to `after` (what it wants
 // stored). The background worker applies them on top of whatever is stored by then,
 // so a writer can't overwrite other writers' updates with a stale whole-object copy.

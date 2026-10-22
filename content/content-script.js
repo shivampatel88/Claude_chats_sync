@@ -1168,7 +1168,8 @@
       }
       const data = await res.json();
       const orgs = Array.isArray(data) ? data : data.organizations || [];
-      const org = orgs.find((o) => !o.is_default_org) || orgs[0];
+      const lastActiveOrg = (document.cookie.match(/(?:^|;\s*)lastActiveOrg=([^;]+)/) || [])[1];
+      const org = pickActiveOrg(orgs, lastActiveOrg && decodeURIComponent(lastActiveOrg));
       if (org) {
         cachedOrgId = org.uuid || org.id || null;
         cachedOrgIdAt = now;

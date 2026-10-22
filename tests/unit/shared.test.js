@@ -13,10 +13,10 @@ const vm = require("vm");
 const shared = {};
 vm.runInNewContext(
   fs.readFileSync(path.join(__dirname, "../../shared/shared.js"), "utf8") +
-    "\nObject.assign(exports, { diffRecords, applyRecordChange });",
+    "\nObject.assign(exports, { diffRecords, applyRecordChange, pickActiveOrg });",
   { exports: shared, TextEncoder, console },
 );
-const { diffRecords, applyRecordChange } = shared;
+const { diffRecords, applyRecordChange, pickActiveOrg } = shared;
 // Objects from the vm context have that realm's Object prototype; compare as plain data.
 const plain = (value) => JSON.parse(JSON.stringify(value));
 
@@ -78,4 +78,21 @@ test("new records are added whole; unchanged records produce no change", () => {
   const change = diffRecords(base, { ...base, acc_c: { accountId: "acc_c", displayName: "carol" } });
   assert.deepEqual(plain(change), { upsert: { acc_c: { accountId: "acc_c", displayName: "carol" } }, update: {}, remove: [] });
   assert.deepEqual(plain(diffRecords(base, stored())), { upsert: {}, update: {}, remove: [] });
+});
+
+const ORGS = [
+  { uuid: "personal", is_default_org: true },
+  { uuid: "team", is_default_org: false },
+];
+
+test("pickActiveOrg follows the lastActiveOrg cookie, even to the default org", () => {
+  assert.equal(pickActiveOrg(ORGS, "personal").uuid, "personal");
+  assert.equal(pickActiveOrg(ORGS, "team").uuid, "team");
+});
+
+test("pickActiveOrg falls back to the first non-default org when the cookie is missing or stale", () => {
+  assert.equal(pickActiveOrg(ORGS, undefined).uuid, "team");
+  assert.equal(pickActiveOrg(ORGS, "an-org-you-left").uuid, "team");
+  assert.equal(pickActiveOrg([{ uuid: "only", is_default_org: true }], null).uuid, "only");
+  assert.equal(pickActiveOrg([], "personal"), null);
 });
