@@ -94,13 +94,15 @@ For engineers, founders, and researchers running multiple Claude accounts (e.g.,
 * **The Challenge**: Claude accounts authenticate using sensitive HTTP-only session tokens (`sessionKey`), host-scoped cookies, and partitioned cookies. Swapping Account A for Account B requires reading the active cookie jar, snapshotting it to local storage, wiping the session, and injecting Account B's cookies — all without corrupting the browser state if the user clicks rapidly or if Chrome suspends the Manifest V3 Service Worker mid-swap.
 * **The Solution**: 
   - Cookie attributes (`hostOnly`, `secure`, `httpOnly`, `sameSite`, and `partitionKey`) are strictly preserved. Domain attributes are explicitly omitted for host-only cookies to prevent Chrome from rejecting `__Host-` prefixed tokens.
-  - All cookie swap operations route through a centralized in-memory mutex (`withVaultLock`) inside `background.js`.
-  - An atomic crash recovery journal (`vaultSwapRecoveryJournal`) is written to `chrome.storage.local` prior to cookie eviction. If the Service Worker crashes mid-swap, the startup lifecycle detects the pending recovery record and restores the original session automatically.
+  - All vault operations route through a centralized in-memory mutex (`withVaultLock`) inside `background.js`.
+  - Background sync of another account never touches the browser's cookie jar: a session-scoped `declarativeNetRequest` rule attaches that account's vaulted cookies only to the service worker's own requests, so open Claude tabs keep their session throughout.
+  - Only Claude's cookies (`claude.ai`, `auth.anthropic.com`) are captured, cleared or restored; other anthropic.com sites stay signed in.
+  - Saved sessions are kept in the extension's own IndexedDB, which content scripts cannot read.
 
 ### 2. Client-Side Semantic Search within Browser Storage Limits
 * **The Challenge**: Standard embedding models output 1536- or 3072-dimensional float arrays. Serializing thousands of 3072-dimension vectors into Chrome's storage consumes ~55 KB per conversation, quickly exhausting memory and slowing cosine similarity scans.
 * **The Solution**:
-  - The Gemini embedding pipeline requests `outputDimensionality: 768`, slicing vector storage footprints by 75% (~14 KB per entry) while maintaining >96% semantic retrieval accuracy for conversational text.
+  - The Gemini embedding pipeline requests `outputDimensionality: 768`, and each vector is stored as base64-encoded int8 (scaled to its largest component): ~1 KB per chat instead of ~14 KB of JSON floats, with cosine similarity preserved to within ~0.1%.
   - Vector similarity uses an optimized dot-product cosine algorithm guarded against zero-vector anomalies and floating-point `NaN` scores.
   - Background indexing processes chats via a polite 2500ms cadence, with a strict 3-retry ceiling on HTTP `429` rate limits and automatic queue aborts if the user switches active accounts mid-index.
 
@@ -235,6 +237,15 @@ Pre-compiled production bundles are tracked in `dist/`, allowing immediate insta
 
 ---
 
+## Privacy
+
+* **Stays in your browser**: chat titles and metadata, indexed message text, search indexes, and saved Claude sessions are kept in this extension's local storage. Saved sessions live in the extension's IndexedDB, outside the reach of its content scripts.
+* **Chrome Sync**: chat titles and account names (not message text or sessions) are synced through `chrome.storage.sync` to your other Chrome profiles signed into the same Google account.
+* **Google Gemini (only if you enable semantic or hybrid search)**: the first and last message of each indexed chat (up to 2,000 characters) is sent to Google's Gemini API, using your own API key, to create its search embedding. Your queries are sent too, to embed them. Google's [Gemini API terms](https://ai.google.dev/gemini-api/terms) apply to that data. Text-only search sends nothing.
+* Nothing is sent to any other server.
+
+---
+
 ## Verification & Hardening History
 
 During development and audits (v6.3.1 through v6.4.0), the codebase underwent deep vulnerability and edge-case remediation:
@@ -242,7 +253,7 @@ During development and audits (v6.3.1 through v6.4.0), the codebase underwent de
 | Audit Item | Subsystem | Solution Implemented | Status |
 | :--- | :--- | :--- | :--- |
 | **DEF-01 / DEF-09** | MV3 Sync Storage | Replaced character counting with exact UTF-8 byte accounting (`TextEncoder`). Added automated `_a`/`_b` sub-chunk packing and stale-chunk GC. | ✅ Hardened |
-| **DEF-02 / RES-01** | Session Vault Concurrency | Serialized all cookie captures, swaps, and restorations behind an in-memory mutex (`withVaultLock`) with an atomic crash recovery journal. | ✅ Hardened |
+| **DEF-02 / RES-01** | Session Vault Concurrency | Serialized all cookie captures and restorations behind an in-memory mutex (`withVaultLock`); background sync attaches vaulted cookies per request instead of swapping the cookie jar. | ✅ Hardened |
 | **DEF-03** | Application Security | Eliminated innerHTML string interpolations in DOM toast builders (`makePendingToast`); replaced with secure DOM node creation to prevent XSS. | ✅ Hardened |
 | **DEF-04** | Cookie API Integrity | Preserved `hostOnly` flags and `partitionKey` attributes. Omitted domain keys for `__Host-` prefixed cookies to prevent browser set rejections. | ✅ Hardened |
 | **DEF-05 / DEF-16** | Indexer Backoff | Bounded HTTP 403 and 429 retries to a maximum of 3 attempts with exponential jitter. Guarded queue processing against mid-flight account switches. | ✅ Hardened |
