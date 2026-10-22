@@ -71,7 +71,6 @@
   let pendingToast = null;
   let pendingNavigationTimer = null;
   let pendingNavigationScheduled = false; // true while the redirect/logout timer is pending on the landing page
-  let googleStartTimer = null;
 
   // ─── Structured debug logging ──────────────────────────────────────────────────
   const CCT = "[CCT]";
@@ -94,7 +93,6 @@
     window.clearTimeout(scrapeTimer);
     window.clearTimeout(syncTimer);
     window.clearTimeout(pendingNavigationTimer);
-    window.clearTimeout(googleStartTimer);
     window.clearTimeout(accountCheckTimer);
     if (observer) {
       observer.disconnect();
@@ -205,32 +203,6 @@
     }
   }
 
-  async function syncSet(value) {
-    if (!hasSyncApi()) return;
-    try {
-      return await chrome.storage.sync.set(value);
-    } catch (error) {
-      if (isExtensionContextInvalidated(error)) {
-        stopTracking();
-        return;
-      }
-      throw error;
-    }
-  }
-
-  async function syncRemove(keys) {
-    if (!hasSyncApi()) return;
-    try {
-      return await chrome.storage.sync.remove(keys);
-    } catch (error) {
-      if (isExtensionContextInvalidated(error)) {
-        stopTracking();
-        return;
-      }
-      throw error;
-    }
-  }
-
   function textOf(element) {
     return (element && element.textContent ? element.textContent : "")
       .replace(/\s+/g, " ")
@@ -331,49 +303,6 @@
       // Rule 4: Never match a button that has no Google reference.
       return false;
     });
-  }
-
-  // Polls for the Google sign-in button and clicks it automatically.
-  // Uses an interval-based loop instead of recursive setTimeout so a slow page load
-  // (which is common after a logout redirect) is handled reliably.
-  async function startGoogleLoginIfAvailable(pendingOpen) {
-    if (!isLoginPage() || pendingOpen.googleStarted) return;
-
-    window.clearTimeout(googleStartTimer);
-    const maxAttempts = 20; // 20 × 500 ms = 10 s max wait
-    let attempts = 0;
-
-    const tryClick = async () => {
-      if (stopped || !isLoginPage() || pendingOpen.googleStarted) return;
-
-      const button = findGoogleSignInElement();
-      if (!button) {
-        attempts += 1;
-        if (attempts >= maxAttempts) {
-          // Could not find Google button — ask user to click manually
-          const detailEl = document.querySelector(
-            '#claude-chat-tracker-toast [style*="color:#b8b0a7"]',
-          );
-          if (detailEl)
-            detailEl.textContent =
-              'Could not find Google button — click "Continue with Google" manually';
-          return;
-        }
-        googleStartTimer = window.setTimeout(tryClick, 500);
-        return;
-      }
-
-      // Persist googleStarted BEFORE clicking — the storage write is awaited so it
-      // completes before any navigation triggered by button.click().
-      await setPendingOpen({
-        ...pendingOpen,
-        googleStarted: true,
-        loginStartedAt: Date.now(),
-      });
-      button.click();
-    };
-
-    googleStartTimer = window.setTimeout(tryClick, 500);
   }
 
   function makePendingToast(pendingOpen) {

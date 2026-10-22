@@ -10,8 +10,6 @@ const STORAGE_KEYS = {
 let searchIndexHandle = null;
 let indexProgressPollTimer = null;
 
-// Phase B: debounce timer for API key saves
-let _semanticKeySaveTimer = null;
 
 let _initialStarredExpanded = false;
 try {
@@ -77,16 +75,6 @@ async function commitLocal(change) {
   if (!response || !response.ok) {
     throw new Error((response && response.error) || "Local write failed");
   }
-}
-
-function syncGet(keys) {
-  if (!hasSyncApi()) return Promise.resolve({});
-  return chrome.storage.sync.get(keys);
-}
-
-function syncSet(values) {
-  if (!hasSyncApi()) return Promise.resolve();
-  return chrome.storage.sync.set(values);
 }
 
 // Render a chat timestamp in Claude's own display style:
@@ -1933,43 +1921,6 @@ function sendSyncToBackground(accounts, chats, deletedAccounts = {}) {
   });
 }
 
-// createAccount: uses showInlineEdit instead of prompt() for consistency with rename.
-// showInlineEdit is defined inside bindEvents, so we store a reference here.
-let _showInlineEdit = null;
-
-async function createAccount() {
-  if (!_showInlineEdit) {
-    console.warn("Account editor is unavailable");
-    state.syncStatus = {
-      ok: false,
-      updatedAt: Date.now(),
-      message: "Account editor is unavailable",
-    };
-    render();
-    return;
-  }
-
-  // Route through the inline edit UI (IMP-02)
-  _showInlineEdit("", async (name) => {
-    const now = Date.now();
-    const accountId = `manual_${now}_${Math.random().toString(36).slice(2, 8)}`;
-    const account = {
-      accountId,
-      email: null,
-      displayName: name,
-      color: colorForAccount(state.accounts),
-      firstSeen: now,
-      lastSeen: now,
-      isManual: true,
-      isFallback: false,
-    };
-    state.accounts[accountId] = account;
-    state.currentAccountId = accountId;
-    await persistData();
-    render();
-  });
-}
-
 // ─── Developer Mode ──────────────────────────────────────────────────────────
 // Applies all dev-mode UI effects after cctDevModeReady has resolved.
 // Safe to call multiple times; each call re-reads window.CCT_DEV_MODE.
@@ -2328,8 +2279,6 @@ function bindEvents() {
     };
   }
 
-  // Expose showInlineEdit so createAccount() can route through the inline panel (IMP-02)
-  _showInlineEdit = showInlineEdit;
 
   const renameAccountBtn = document.getElementById("renameAccountBtn");
   if (renameAccountBtn) {
