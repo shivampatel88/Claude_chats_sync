@@ -29,6 +29,8 @@ interface QueueState {
   embeddingError: 'invalid-key' | 'rate-limited' | null;
   rateLimitCooldownMs?: number;
   retryCounts?: Record<string, number>;
+  // When any tab last finished an item; paces fetches across all tabs, not per tab.
+  lastProcessedAt?: number;
 }
 
 interface CctInternal {
@@ -293,7 +295,15 @@ export class IndexingQueue {
     this.processNextTimeout = setTimeout(() => this.processNext(), delay);
   }
 
+  // Every open claude.ai tab runs its own IndexingQueue over the one stored queue state.
+  // The lock (shared by all claude.ai tabs) makes each step — read state, fetch, write
+  // the index, save state — atomic, so two tabs never take the same chat or drop each
+  // other's index writes.
   async processNext(): Promise<void> {
+    await navigator.locks.request('cct-indexing-queue', () => this.processNextItem());
+  }
+
+  private async processNextItem(): Promise<void> {
     this.isProcessing = true;
     try {
       const state = await this.loadState();
@@ -365,6 +375,13 @@ export class IndexingQueue {
           }
         }
 
+        return;
+      }
+
+      // Another tab may have just processed an item; keep one fetch per delayMs overall.
+      const wait = (state.lastProcessedAt ?? 0) + this.delayMs - Date.now();
+      if (wait > 0) {
+        this._scheduleNext(wait);
         return;
       }
 
@@ -490,6 +507,7 @@ export class IndexingQueue {
         }
       }
 
+      state.lastProcessedAt = Date.now();
       await this.saveState(state);
 
       // Schedule next item with inter-fetch delay

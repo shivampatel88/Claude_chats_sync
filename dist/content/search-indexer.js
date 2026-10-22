@@ -174,7 +174,14 @@
       }
       this.processNextTimeout = setTimeout(() => this.processNext(), delay);
     }
+    // Every open claude.ai tab runs its own IndexingQueue over the one stored queue state.
+    // The lock (shared by all claude.ai tabs) makes each step — read state, fetch, write
+    // the index, save state — atomic, so two tabs never take the same chat or drop each
+    // other's index writes.
     async processNext() {
+      await navigator.locks.request("cct-indexing-queue", () => this.processNextItem());
+    }
+    async processNextItem() {
       this.isProcessing = true;
       try {
         const state = await this.loadState();
@@ -232,6 +239,11 @@
             } catch (_) {
             }
           }
+          return;
+        }
+        const wait = (state.lastProcessedAt ?? 0) + this.delayMs - Date.now();
+        if (wait > 0) {
+          this._scheduleNext(wait);
           return;
         }
         const chatId = state.pendingChatIds.shift();
@@ -334,6 +346,7 @@
             state.failedChatIds.push(chatId);
           }
         }
+        state.lastProcessedAt = Date.now();
         await this.saveState(state);
         this._scheduleNext(this.delayMs);
       } finally {
