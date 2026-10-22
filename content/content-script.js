@@ -1989,18 +1989,8 @@
       });
     }
 
-    // Intercept history.pushState and history.replaceState (used by Claude's SPA router).
-    const origPushState = history.pushState.bind(history);
-    history.pushState = function (...args) {
-      origPushState(...args);
-      onNavigate();
-    };
-
-    const origReplaceState = history.replaceState.bind(history);
-    history.replaceState = function (...args) {
-      origReplaceState(...args);
-      onNavigate();
-    };
+    // (Patching history.pushState here would not work: content scripts run in an
+    // isolated world, so the page's own router never calls this world's copy.)
 
     // Also handle browser back/forward navigation.
     window.addEventListener("popstate", onNavigate);
