@@ -130,7 +130,7 @@ For engineers, founders, and researchers running multiple Claude accounts (e.g.,
 | **Language** | TypeScript 5.x & Vanilla JavaScript | Strict static typing for complex storage schemas, embedding matrices, and API contracts; zero runtime overhead. |
 | **Bundler** | esbuild (v0.28) | Sub-millisecond IIFE compilation for content scripts and TypeScript modules without heavy Webpack overhead. |
 | **Full-Text Search** | MiniSearch (BM25) | Embedded, zero-dependency BM25 full-text indexing with fuzzy term matching running 100% offline. |
-| **Vector Embeddings** | Google Gemini `text-embedding-004` (768-dim) | Dense vector semantic search with low dimensionality and free-tier accessibility via user API keys. |
+| **Vector Embeddings** | Google Gemini `gemini-embedding-001` (768-dim) | Dense vector semantic search with low dimensionality and free-tier accessibility via user API keys. |
 | **Storage Architecture** | `chrome.storage.local` + `sync` | Offline-first local storage for vectors and full text; chunked quota-managed sync for cross-device profile portability. |
 | **Styling & UI** | Vanilla CSS (OKLCH Color Spaces) | Zero CSS framework bloat; hardware-accelerated transforms, physical specular catchlights, and dynamic custom properties. |
 
