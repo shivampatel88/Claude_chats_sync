@@ -51,8 +51,10 @@ const CONTENT_DELAY_MS = 1000; // slow chat-content responses so two indexing ta
 const TAB_SYNC_INTERVAL_MS = 30000; // MIN_SYNC_INTERVAL_MS in content-script.js
 const DEBUG = Boolean(process.env.CCT_E2E_DEBUG);
 
+// A also belongs to a team org. Its personal org is the default and is the one claude.ai
+// is showing (lastActiveOrg), so the team org must not be mistaken for the account.
 const ACCOUNTS = {
-  A: { session: "session-A", org: "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa", email: "alice@example.com" },
+  A: { session: "session-A", org: "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa", teamOrg: "cccccccc-3333-4333-8333-cccccccccccc", email: "alice@example.com" },
   B: { session: "session-B", org: "bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb", email: "bob@example.com" },
 };
 const CHATS = {
@@ -107,13 +109,16 @@ function startFakeClaude(tmp) {
     };
 
     if (url.pathname === "/api/organizations") {
-      return who ? json(200, [{ uuid: ACCOUNTS[who].org, is_default_org: false }]) : json(401, {});
+      if (!who) return json(401, {});
+      const { org, teamOrg } = ACCOUNTS[who];
+      return json(200, teamOrg ? [{ uuid: org, is_default_org: true }, { uuid: teamOrg, is_default_org: false }] : [{ uuid: org, is_default_org: false }]);
     }
     if (url.pathname === "/api/account") {
       return who ? json(200, { email_address: ACCOUNTS[who].email }) : json(401, {});
     }
     const conv = url.pathname.match(/^\/api\/organizations\/([^/]+)\/chat_conversations$/);
     if (conv) {
+      if (who && conv[1] === ACCOUNTS[who].teamOrg) return json(200, []); // the team org has no chats
       const owner = Object.keys(ACCOUNTS).find((k) => ACCOUNTS[k].org === conv[1]);
       if (!who || who !== owner) return json(403, {});
       if (who === "B") await sleep(SYNC_WINDOW_MS);
@@ -266,9 +271,15 @@ async function run() {
     // The content script only scrapes visible tabs, like the tab a user is looking at.
     await tabCdp.send("Page.bringToFront");
     await tabCdp.send("Emulation.setFocusEmulationEnabled", { enabled: true });
-    await waitFor(`content script to store account A (tab hidden: ${await tabCdp.evaluate("document.hidden")})`, () =>
+    const storedA = await waitFor("content script to store account A", () =>
       swCdp.evaluate(`chrome.storage.local.get(["accounts","chats"]).then(d => !!(d.accounts && d.accounts["${accA}"]) && Object.keys(d.chats || {}).length >= ${CHATS.A.length})`),
-    );
+    ).catch(() => false);
+    const trackedAs = await swCdp.evaluate(`chrome.storage.local.get("currentAccountId").then(d => d.currentAccountId)`);
+    check("the tab tracks the org claude.ai is showing (lastActiveOrg), not another org", storedA && trackedAs === accA, `tracked as ${trackedAs}, expected ${accA}`);
+    const vaultedA = await waitFor("A's session in the vault", () =>
+      swCdp.evaluate(`chrome.storage.local.get("sessionVault").then(d => !!(d.sessionVault || {})["${accA}"])`),
+    ).catch(() => false);
+    check("the vault saves the logged-in account's session", vaultedA, "no sessionVault entry for A");
 
     // A second claude.ai window, also logged in as A. Its first scrape syncs at once;
     // its next sync is throttled to TAB_SYNC_INTERVAL_MS after that.
@@ -365,7 +376,7 @@ async function run() {
       await chrome.tabs.sendMessage(tabs[0].id, { type: "CCT_INDEX_ACCOUNT", accountId: "${accA}", orgId: null, apiKey: null });
       return tabs.length;
     })`);
-    await waitFor("indexing to start", () => swCdp.evaluate(`chrome.storage.local.get("indexingQueue").then(d => d.indexingQueue && d.indexingQueue.status === "running")`));
+    await waitFor("indexing to start", () => swCdp.evaluate(`chrome.storage.local.get("indexingQueue").then(d => d.indexingQueue && d.indexingQueue.status === "running")`)).catch(() => null);
     await popupCdp.evaluate(`chrome.tabs.sendMessage(window.__claudeTabIds[1], { type: "CCT_RESUME_INDEXING" })`);
     await waitFor("indexing to finish", () => swCdp.evaluate(`chrome.storage.local.get("indexingQueue").then(d => d.indexingQueue && d.indexingQueue.status === "complete")`), 60000).catch(() => null);
 
@@ -420,6 +431,34 @@ async function run() {
     const claude = await signIn("https://claude.ai/login/google-auth");
     check("Claude's Google sign-in gets login_hint for B", claude.loginHint === ACCOUNTS.B.email, `login_hint=${claude.loginHint}`);
     check("Claude's Google sign-in is auto-continued", claude.approved, "Continue was not clicked");
+
+    // ── More chats than chrome.storage.sync can hold ──
+    // 800 chats, all seen within the last 90 days, with 200-character titles: ~2.5× the
+    // 100 KB sync quota. Sent as one SYNC_DATA, as a tab or the popup would.
+    const QUOTA_CHATS = 800;
+    const quotaSync = (count) => popupCdp.evaluate(`(() => {
+      const chats = {};
+      for (let i = 0; i < ${count}; i++) {
+        const chatId = "quota-" + String(i).padStart(4, "0");
+        const sid = "${accA}:" + chatId;
+        chats[sid] = { storageId: sid, chatId, accountId: "${accA}", title: ("Long title " + i + " ").padEnd(200, "x"),
+          firstSeen: Date.now() - 86400000, lastSeen: Date.now() - i * 60000, sidebarOrder: i, orderSeenAt: Date.now() };
+      }
+      return chrome.runtime.sendMessage({ type: "SYNC_DATA", accounts: {}, chats, deletedAccounts: {}, deletedChatIds: [] });
+    })()`);
+    const overQuota = await quotaSync(QUOTA_CHATS);
+    const quotaState = await swCdp.evaluate(`(async () => {
+      const bytes = await chrome.storage.sync.getBytesInUse(null);
+      const all = await chrome.storage.sync.get(null);
+      const ids = new Set();
+      for (const [key, rows] of Object.entries(all)) if (key.startsWith("syncChats_") && Array.isArray(rows)) rows.forEach((r) => ids.add(r.c));
+      return { bytes, quota: chrome.storage.sync.QUOTA_BYTES, ids: [...ids] };
+    })()`);
+    const nextSync = await quotaSync(QUOTA_CHATS + 1);
+    check("an over-quota sync succeeds by leaving out the oldest chats", overQuota && overQuota.ok && overQuota.prunedCount > 0, JSON.stringify(overQuota));
+    check("sync storage stays within its quota", quotaState.bytes <= quotaState.quota, `${quotaState.bytes} of ${quotaState.quota} bytes`);
+    check("the most recently seen chats are the ones kept", quotaState.ids.includes("quota-0000") && !quotaState.ids.includes(`quota-${String(QUOTA_CHATS - 1).padStart(4, "0")}`), `${quotaState.ids.filter((id) => id.startsWith("quota-")).length} quota chats kept`);
+    check("the next sync succeeds too", nextSync && nextSync.ok, JSON.stringify(nextSync));
 
     [browserCdp, swCdp, tabCdp, tab2Cdp, popupCdp].forEach((c) => c.close());
   } catch (err) {
