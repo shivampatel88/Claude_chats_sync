@@ -488,6 +488,27 @@ async function run() {
     check("embeddings are stored compactly (≤ 1.2 KB each)", storedEmbeddings.length > 0 && storedEmbeddings.every(([, size]) => size <= 1200), JSON.stringify(storedEmbeddings));
     check("stored embeddings keep their direction (cosine ≥ 0.999)", similarities.every((s) => s >= 0.999), JSON.stringify(similarities));
 
+    // ── Indexing again, now with the second window's Claude tab in the background ──
+    // A hidden tab must not stop the queue that a visible tab is working through.
+    // Open a tab on top of one Claude tab, in that tab's own window.
+    const coverTabId = await popupCdp.evaluate(`chrome.tabs.query({ url: "https://claude.ai/*" }).then(async ([visible, hidden]) => {
+      window.__visibleClaudeTab = visible.id;
+      window.__hiddenClaudeTab = hidden.id;
+      return (await chrome.tabs.create({ windowId: hidden.windowId, url: "about:blank", active: true })).id;
+    })`);
+    await sleep(500);
+    const hiddenStates = [await tabCdp.evaluate("document.hidden"), await tab2Cdp.evaluate("document.hidden")];
+    await swCdp.evaluate(`chrome.storage.local.remove(["searchIndex_${accA}", "embeddingIndex_${accA}", "indexingQueue"])`);
+    await popupCdp.evaluate(`chrome.tabs.sendMessage(window.__visibleClaudeTab, { type: "CCT_INDEX_ACCOUNT", accountId: "${accA}", orgId: null, apiKey: "${API_KEY}" })`);
+    await waitFor("re-indexing to start", () => swCdp.evaluate(`chrome.storage.local.get("indexingQueue").then(d => d.indexingQueue && d.indexingQueue.status === "running")`)).catch(() => null);
+    await popupCdp.evaluate(`chrome.tabs.sendMessage(window.__hiddenClaudeTab, { type: "CCT_RESUME_INDEXING" })`);
+    await waitFor("re-indexing to finish", () => swCdp.evaluate(`chrome.storage.local.get("indexingQueue").then(d => d.indexingQueue && d.indexingQueue.status === "complete")`), 40000).catch(() => null);
+    const reindexed = await swCdp.evaluate(`Promise.all([chrome.storage.local.get("searchIndex_${accA}"), chrome.storage.local.get("indexingQueue")])
+      .then(([idx, q]) => ({ indexed: Object.keys(idx["searchIndex_${accA}"] || {}).length, status: q.indexingQueue && q.indexingQueue.status }))`);
+    const oneTabHidden = hiddenStates.filter(Boolean).length === 1;
+    check("indexing finishes even when one Claude tab is in the background", oneTabHidden && reindexed.indexed === aIds.length && reindexed.status === "complete", `hidden=${JSON.stringify(hiddenStates)} ${JSON.stringify(reindexed)}`);
+    await popupCdp.evaluate(`chrome.tabs.remove(${coverTabId})`);
+
     // By now the second window's pending sync has fired.
     const untilTabSync = tab2SyncedAt + TAB_SYNC_INTERVAL_MS + 3000 - Date.now();
     if (untilTabSync > 0) await sleep(untilTabSync);
