@@ -63,6 +63,7 @@
   // Gate: true only after initProfileLocalId() confirms a fresh orgId.
   // Reset to false on logout so the next login re-arms it.
   let isIdentityReady = false;
+  let identityWaiters = []; // runFullScrape calls waiting for isIdentityReady
   let initInProgress = false; // prevents concurrent re-entry of initProfileLocalId
   let warnedMissingAccount = false;
   let warnedStorageUnavailable = false;
@@ -969,7 +970,8 @@
     } catch (_error) {
       cctError("❌ Init failed:", _error);
     } finally {
-      isIdentityReady = true;  // unblock any scrapes waiting in the poll loop
+      isIdentityReady = true;
+      identityWaiters.splice(0).forEach((resolve) => resolve()); // unblock waiting scrapes
       initInProgress = false;
       cctGroupEnd();
     }
@@ -1711,10 +1713,9 @@
     if (stopped) return;
 
     // RC-3 fix: isIdentityReady is a resettable boolean (was a one-shot Promise).
-    // Poll with a 50 ms yield so we never block the JS thread while waiting for
-    // initProfileLocalId() to confirm the orgId after a re-login.
-    while (!isIdentityReady) {
-      await new Promise((r) => setTimeout(r, 50));
+    // Wait for initProfileLocalId() to confirm the orgId after a re-login.
+    if (!isIdentityReady) {
+      await new Promise((resolve) => identityWaiters.push(resolve));
       if (stopped) return;
     }
 
