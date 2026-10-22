@@ -29,8 +29,9 @@
 //
 // Usage: node tests/e2e/extension.test.js [--ext <extension dir>]
 //        CCT_E2E_DEBUG=1 also turns on the extension's dev-mode logs and streams the console.
-// Needs Node 22+, openssl on PATH, and Edge/Chromium (override with CHROME_PATH).
-// Branded Google Chrome 137+ ignores --load-extension, so Edge is the default.
+// Needs Node 22+, openssl on PATH, and Microsoft Edge (override with CHROME_PATH).
+// Google Chrome 137+ and Chrome for Testing ignore --load-extension, so Edge is the default;
+// CI runs this on windows-latest, which ships Edge.
 
 "use strict";
 
@@ -49,6 +50,8 @@ const DEBUG_PORT = 9339;
 const SYNC_WINDOW_MS = 4000;
 const CONTENT_DELAY_MS = 1000; // slow chat-content responses so two indexing tabs overlap
 const TAB_SYNC_INTERVAL_MS = 30000; // MIN_SYNC_INTERVAL_MS in content-script.js
+const CDP_TIMEOUT_MS = 60000;
+const RUN_TIMEOUT_MS = 6 * 60 * 1000;
 const DEBUG = Boolean(process.env.CCT_E2E_DEBUG);
 const EXTENSION_NAME = JSON.parse(fs.readFileSync(path.join(EXT_DIR, "manifest.json"), "utf8")).name;
 const PAGE_SIZE = 2; // the fake caps conversation pages well below the requested limit
@@ -223,14 +226,24 @@ async function cdpConnect(wsUrl) {
       pending.delete(msg.id);
     }
   });
-  const send = (method, params = {}) =>
+  // Every call is bounded, so a step that never settles fails (and names itself) instead of hanging.
+  const send = (method, params = {}, label = method) =>
     new Promise((resolve, reject) => {
       const id = ++seq;
-      pending.set(id, (msg) => (msg.error ? reject(new Error(`${method}: ${msg.error.message}`)) : resolve(msg.result)));
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`${label}: no reply within ${CDP_TIMEOUT_MS / 1000} s`));
+      }, CDP_TIMEOUT_MS);
+      pending.set(id, (msg) => {
+        clearTimeout(timer);
+        if (msg.error) reject(new Error(`${label}: ${msg.error.message}`));
+        else resolve(msg.result);
+      });
       ws.send(JSON.stringify({ id, method, params }));
     });
   const evaluate = async (expression, contextId) => {
-    const r = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true, ...(contextId ? { contextId } : {}) });
+    const label = `evaluate(${expression.replace(/\s+/g, " ").slice(0, 80)}…)`;
+    const r = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true, ...(contextId ? { contextId } : {}) }, label);
     if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text);
     return r.result.value;
   };
@@ -631,6 +644,12 @@ async function run() {
   console.log(`\n${results.length - failed}/${results.length} passed`);
   return failed === 0;
 }
+
+// Last resort, so CI never hangs on a run that stops making progress.
+setTimeout(() => {
+  console.error(`E2E ERROR: run did not finish within ${RUN_TIMEOUT_MS / 60000} minutes`);
+  process.exit(1);
+}, RUN_TIMEOUT_MS).unref();
 
 run().then(
   (ok) => process.exit(ok ? 0 : 1),
