@@ -334,9 +334,7 @@ input {
 
 .icon-button,
 .ghost-button,
-.small-button,
 .text-button,
-.mode-tab,
 .filter-pill {
   border: 1px solid transparent;
   background: transparent;
@@ -359,7 +357,6 @@ input {
 }
 
 .ghost-button,
-.small-button,
 .text-button {
   height: 30px;
   border-radius: 8px;
@@ -370,9 +367,7 @@ input {
 
 .icon-button:hover,
 .ghost-button:hover,
-.small-button:hover,
 .text-button:hover,
-.mode-tab:hover,
 .filter-pill:hover {
   background: rgb(var(--ink) / 0.06);
   color: var(--text);
@@ -381,9 +376,7 @@ input {
 
 .icon-button:focus-visible,
 .ghost-button:focus-visible,
-.small-button:focus-visible,
 .text-button:focus-visible,
-.mode-tab:focus-visible,
 .filter-pill:focus-visible {
   background: rgb(var(--ink) / 0.08);
   color: var(--text);
@@ -397,7 +390,6 @@ input {
 
 .icon-button:disabled,
 .ghost-button:disabled,
-.small-button:disabled,
 .text-button:disabled {
   cursor: default;
   opacity: 0.45;
@@ -1009,21 +1001,6 @@ button.section-header-collapsible[aria-expanded="true"] .section-chevron {
   align-items: center;
 }
 
-.confirm-inline {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.confirm-yes {
-  color: var(--green);
-}
-
-.confirm-yes:hover {
-  border-color: rgba(101, 196, 136, 0.4);
-  background: rgba(101, 196, 136, 0.12);
-}
-
 .danger-button:hover {
   color: var(--danger);
   border-color: rgba(238, 124, 118, 0.4);
@@ -1170,24 +1147,6 @@ button.section-header-collapsible[aria-expanded="true"] .section-chevron {
   background: transparent;
 }
 
-.semantic-toggle-label {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  cursor: pointer;
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--text);
-  user-select: none;
-}
-
-.semantic-checkbox {
-  width: 14px;
-  height: 14px;
-  accent-color: var(--accent);
-  cursor: pointer;
-}
-
 .semantic-badge {
   font-size: 10px;
   font-weight: 600;
@@ -1224,33 +1183,6 @@ button.section-header-collapsible[aria-expanded="true"] .section-chevron {
   fill: none;
 }
 
-.semantic-settings-panel {
-  padding: 12px 14px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  border-bottom: 1px solid rgb(var(--ink) / 0.06);
-}
-
-.semantic-field-row {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-
-.semantic-field-label {
-  font-size: 10px;
-  font-weight: 600;
-  color: var(--soft);
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-}
-
-.semantic-key-row {
-  display: flex;
-  gap: 8px;
-}
-
 .semantic-key-input {
   flex: 1;
   background: rgb(var(--ink) / 0.05);
@@ -1267,25 +1199,6 @@ button.section-header-collapsible[aria-expanded="true"] .section-chevron {
 .semantic-key-input:focus {
   border-color: rgb(var(--ink) / 0.25);
   background: rgb(var(--ink) / 0.05);
-}
-
-.semantic-key-status {
-  font-size: 11px;
-  min-height: 14px;
-}
-
-.semantic-key-status.ok {
-  color: var(--green);
-}
-
-.semantic-key-status.error {
-  color: var(--danger);
-}
-
-.semantic-embed-status {
-  font-size: 11px;
-  color: var(--soft);
-  min-height: 14px;
 }
 
 /* Settings Drawer Account actions */

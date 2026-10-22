@@ -339,7 +339,6 @@
     markSessionExpired,
     removeSavedSession,
     clearClaudeCookies,
-    getActiveClaudeCookies,
     injectCookies,
   };
 })(typeof window !== "undefined" ? window : self);

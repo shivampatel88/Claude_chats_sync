@@ -13,7 +13,6 @@
 // API (exposed on window.cctDiag):
 //   push(category, data)  — record one event (non-blocking)
 //   export()              — flush + return full log as an array (dev mode only)
-//   clear()               — wipe buffer and storage
 //
 // Load order: must be loaded BEFORE shared.js and content-script.js.
 
@@ -79,23 +78,6 @@
     }
   }
 
-  async function _clear() {
-    _buf.length = 0;
-    if (_timer) {
-      clearTimeout(_timer);
-      _timer = null;
-    }
-    if (
-      typeof chrome === "undefined" ||
-      !chrome.storage ||
-      !chrome.storage.local
-    )
-      return;
-    try {
-      await chrome.storage.local.remove([CCT_DIAG_KEY]);
-    } catch (_) {}
-  }
-
   // Flush when the tab/popup goes hidden — ensures events are not lost when the
   // service worker sleeps or the popup closes before the debounce fires.
   if (typeof document !== "undefined") {
@@ -109,7 +91,6 @@
     window.cctDiag = {
       push: _push,
       export: _export,
-      clear: _clear,
     };
   }
 })();

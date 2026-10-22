@@ -300,36 +300,6 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return true;
   }
 
-  // TOMBSTONE_ACCOUNT
-  if (message.type === "TOMBSTONE_ACCOUNT") {
-    const { accountId } = message;
-    bgLog("🪦 TOMBSTONE_ACCOUNT:", accountId);
-    (async () => {
-      try {
-        const data = await chrome.storage.sync.get([SYNC_KEYS.deletedAccounts]);
-        const deletedAccounts = data[SYNC_KEYS.deletedAccounts] || {};
-        if (!deletedAccounts[accountId]) {
-          deletedAccounts[accountId] = {
-            accountId,
-            deletedAt: Date.now(),
-            auto: true,
-          };
-          await chrome.storage.sync.set({
-            [SYNC_KEYS.deletedAccounts]: deletedAccounts,
-          });
-          bgLog("🪦 Tombstone written to sync for", accountId);
-        } else {
-          bgLog("🪦 Tombstone already exists for", accountId);
-        }
-        sendResponse({ ok: true });
-      } catch (err) {
-        bgWarn("🪦 TOMBSTONE_ACCOUNT error:", err);
-        sendResponse({ ok: false });
-      }
-    })();
-    return true;
-  }
-
   // Phase 1: Tombstone resurrection
   if (message.type === "RESURRECT_ACCOUNT") {
     const { accountId } = message;

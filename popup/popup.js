@@ -5,8 +5,6 @@ const STORAGE_KEYS = {
   chats: "chats",
   currentAccountId: "currentAccountId",
   syncStatus: "syncStatus",
-  pendingOpen: "pendingOpen",
-  searchMode: "searchMode",
 };
 
 let searchIndexHandle = null;
@@ -2675,12 +2673,5 @@ document.addEventListener("DOMContentLoaded", async () => {
     await window.cctDevModeReady;
   }
   applyDevMode();
-  if (window.migrateLegacyData) {
-    try {
-      await window.migrateLegacyData();
-    } catch (e) {
-      console.error("Migration failed:", e);
-    }
-  }
   reloadData();
 });
