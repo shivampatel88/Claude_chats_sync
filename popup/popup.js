@@ -1394,53 +1394,10 @@ async function openChat(chat) {
   chrome.tabs.create({ url: chat.url });
 }
 
-// Deletes every cookie set by Claude.ai and Anthropic's auth service so the
-// browser has no active session.  Requires "cookies" permission in manifest.json.
-//
-// Phase 4 fix: construct multiple URL variants per cookie to handle strict subdomain
-// bindings (e.g. session.claude.ai vs claude.ai vs www.claude.ai).
-// Chrome's cookies.remove() silently ignores a URL that doesn't match the cookie's
-// origin — so we try all plausible origins and swallow individual failures.
+// Deletes Claude's session cookies so the browser has no active Claude session.
+// Same cookie set as the vault uses, so other anthropic.com sites stay signed in.
 async function clearClaudeSession() {
-  if (!chrome.cookies) return;
-  const domains = ["claude.ai", "anthropic.com", "auth.anthropic.com"];
-  try {
-    for (const domain of domains) {
-      const cookies = await chrome.cookies.getAll({ domain });
-      await Promise.all(
-        cookies.map((cookie) => {
-          // Strip leading dot that Chrome prepends for domain cookies.
-          const host = cookie.domain.startsWith(".")
-            ? cookie.domain.slice(1)
-            : cookie.domain;
-          // Derive root domain (last two labels: e.g. "session.claude.ai" → "claude.ai")
-          const parts = host.split(".");
-          const rootDomain =
-            parts.length >= 2 ? parts.slice(-2).join(".") : host;
-          const path = cookie.path || "/";
-
-          // Build an exhaustive set of URL variants:
-          // • exact host with both protocols
-          // • www. prefix of root domain with both protocols
-          // This covers strict-subdomain bindings that a single URL would miss.
-          const urlVariants = [
-            `https://${host}${path}`,
-            `http://${host}${path}`,
-            `https://www.${rootDomain}${path}`,
-            `http://www.${rootDomain}${path}`,
-          ];
-
-          return Promise.all(
-            urlVariants.map((url) =>
-              chrome.cookies.remove({ url, name: cookie.name }).catch(() => {}),
-            ),
-          );
-        }),
-      );
-    }
-  } catch (err) {
-    console.warn("[Claude Chat Tracker] Could not clear session cookies:", err);
-  }
+  await window.CctVault.clearClaudeCookies();
 }
 
 function createOpenIcon() {

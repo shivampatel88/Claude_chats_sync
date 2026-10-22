@@ -6,14 +6,61 @@
 
 (function (root) {
   const VAULT_STORAGE_KEY = "sessionVault";
-  const CLAUDE_DOMAINS = ["claude.ai", "anthropic.com", "auth.anthropic.com"];
+  // Only Claude's own cookies. "anthropic.com" would also match console.anthropic.com
+  // and the rest of anthropic.com, so every switch logged the user out of those sites.
+  const CLAUDE_DOMAINS = ["claude.ai", "auth.anthropic.com"];
   const VTAG = "[CCT-VAULT]";
+
+  function isClaudeCookie(cookie) {
+    const host = (cookie.domain || "").replace(/^\./, "");
+    return CLAUDE_DOMAINS.some((domain) => host === domain || host.endsWith(`.${domain}`));
+  }
+
+  // Saved sessions live in this extension's IndexedDB, not chrome.storage.local:
+  // content scripts can read chrome.storage.local, but not the extension's IndexedDB.
+  const VAULT_DB = "cct-session-vault";
+
+  function vaultStore(mode, operation) {
+    return new Promise((resolve, reject) => {
+      const open = indexedDB.open(VAULT_DB, 1);
+      open.onupgradeneeded = () => open.result.createObjectStore("vault");
+      open.onerror = () => reject(open.error);
+      open.onsuccess = () => {
+        const db = open.result;
+        const tx = db.transaction("vault", mode);
+        const request = operation(tx.objectStore("vault"));
+        tx.oncomplete = () => {
+          db.close();
+          resolve(request.result);
+        };
+        tx.onerror = () => {
+          db.close();
+          reject(tx.error);
+        };
+      };
+    });
+  }
+
+  async function readVault() {
+    const stored = (await vaultStore("readonly", (s) => s.get(VAULT_STORAGE_KEY))) || {};
+    // Earlier versions kept the vault in chrome.storage.local; move it out on first read.
+    const legacy = (await chrome.storage.local.get(VAULT_STORAGE_KEY))[VAULT_STORAGE_KEY];
+    if (!legacy) return stored;
+    const merged = { ...legacy, ...stored };
+    await writeVault(merged);
+    await chrome.storage.local.remove(VAULT_STORAGE_KEY);
+    return merged;
+  }
+
+  function writeVault(vault) {
+    return vaultStore("readwrite", (s) => s.put(vault, VAULT_STORAGE_KEY));
+  }
 
   const vLog = (...a) => console.log(VTAG, ...a);
   const vWarn = (...a) => console.warn(VTAG, ...a);
 
   /**
-   * Clears all authentication and session cookies for Claude.ai and Anthropic domains.
+   * Clears all of Claude's authentication and session cookies (CLAUDE_DOMAINS only).
    */
   async function clearClaudeCookies() {
     if (typeof chrome === "undefined" || !chrome.cookies) return;
@@ -25,16 +72,10 @@
             const host = cookie.domain.startsWith(".")
               ? cookie.domain.slice(1)
               : cookie.domain;
-            const parts = host.split(".");
-            const rootDomain =
-              parts.length >= 2 ? parts.slice(-2).join(".") : host;
             const path = cookie.path || "/";
-            const urlVariants = [
-              `https://${host}${path}`,
-              `http://${host}${path}`,
-              `https://www.${rootDomain}${path}`,
-              `http://www.${rootDomain}${path}`,
-            ];
+            // The cookie's own host only: a www.<root> variant could remove a
+            // same-named cookie belonging to another anthropic.com site.
+            const urlVariants = [`https://${host}${path}`, `http://${host}${path}`];
             return Promise.all(
               urlVariants.map((url) =>
                 chrome.cookies
@@ -172,8 +213,7 @@
       }
     }
 
-    const data = await chrome.storage.local.get(VAULT_STORAGE_KEY);
-    const vault = data[VAULT_STORAGE_KEY] || {};
+    const vault = await readVault();
 
     const existing = vault[targetAccountId] || {};
     vault[targetAccountId] = {
@@ -185,7 +225,7 @@
       cookies,
     };
 
-    await chrome.storage.local.set({ [VAULT_STORAGE_KEY]: vault });
+    await writeVault(vault);
     vLog(`💾 Session vault saved for ${targetAccountId} (${email || "no email"}) with ${cookies.length} cookies (orgId: ${resolvedOrgId || "unknown"})`);
     return vault[targetAccountId];
   }
@@ -195,8 +235,7 @@
    */
   async function restoreSession(accountId) {
     if (!accountId) return { ok: false, error: "NO_ACCOUNT_ID" };
-    const data = await chrome.storage.local.get(VAULT_STORAGE_KEY);
-    const vault = data[VAULT_STORAGE_KEY] || {};
+    const vault = await readVault();
     const session = vault[accountId];
 
     if (!session || !Array.isArray(session.cookies) || session.cookies.length === 0) {
@@ -207,7 +246,8 @@
     await clearClaudeCookies();
 
     // 2. Inject target account's cookies
-    const count = await injectCookies(session.cookies);
+    // Sessions saved by earlier versions also hold other anthropic.com sites' cookies.
+    const count = await injectCookies(session.cookies.filter(isClaudeCookie));
 
     // 3. Mark current active account in local storage
     await chrome.storage.local.set({ currentAccountId: accountId });
@@ -221,8 +261,7 @@
    */
   async function hasSavedSession(accountId) {
     if (!accountId) return false;
-    const data = await chrome.storage.local.get(VAULT_STORAGE_KEY);
-    const vault = data[VAULT_STORAGE_KEY] || {};
+    const vault = await readVault();
     const s = vault[accountId];
     return Boolean(s && Array.isArray(s.cookies) && s.cookies.length > 0 && !s.expired);
   }
@@ -231,8 +270,7 @@
    * Retrieves summary metadata for all sessions in the vault without leaking sensitive cookie values.
    */
   async function getAllSessionMetadata() {
-    const data = await chrome.storage.local.get(VAULT_STORAGE_KEY);
-    const vault = data[VAULT_STORAGE_KEY] || {};
+    const vault = await readVault();
     const meta = {};
     for (const [accId, s] of Object.entries(vault)) {
       meta[accId] = {
@@ -252,11 +290,10 @@
    */
   async function markSessionExpired(accountId) {
     if (!accountId) return;
-    const data = await chrome.storage.local.get(VAULT_STORAGE_KEY);
-    const vault = data[VAULT_STORAGE_KEY] || {};
+    const vault = await readVault();
     if (vault[accountId]) {
       vault[accountId].expired = true;
-      await chrome.storage.local.set({ [VAULT_STORAGE_KEY]: vault });
+      await writeVault(vault);
       vWarn(`⚠️ Session marked as expired for account ${accountId}`);
     }
   }
@@ -266,17 +303,35 @@
    */
   async function removeSavedSession(accountId) {
     if (!accountId) return;
-    const data = await chrome.storage.local.get(VAULT_STORAGE_KEY);
-    const vault = data[VAULT_STORAGE_KEY] || {};
+    const vault = await readVault();
     if (vault[accountId]) {
       delete vault[accountId];
-      await chrome.storage.local.set({ [VAULT_STORAGE_KEY]: vault });
+      await writeVault(vault);
       vLog(`🗑️ Session vault deleted for ${accountId}`);
     }
   }
 
+  async function getSession(accountId) {
+    return (await readVault())[accountId] || null;
+  }
+
+  async function updateSession(accountId, fields) {
+    const vault = await readVault();
+    if (!vault[accountId]) return;
+    vault[accountId] = { ...vault[accountId], ...fields };
+    await writeVault(vault);
+  }
+
+  async function clearVault() {
+    await vaultStore("readwrite", (s) => s.delete(VAULT_STORAGE_KEY));
+    await chrome.storage.local.remove(VAULT_STORAGE_KEY);
+  }
+
   // Export onto root (window or self)
   root.CctVault = {
+    getSession,
+    updateSession,
+    clearVault,
     captureSession,
     restoreSession,
     hasSavedSession,

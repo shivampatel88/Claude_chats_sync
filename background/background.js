@@ -455,9 +455,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         sendResponse({ ok: false, error: "Session vault not loaded" });
         return;
       }
-      const data = await chrome.storage.local.get(["sessionVault", "currentAccountId", "accounts", "chats"]);
-      const vault = data.sessionVault || {};
-      const targetSession = vault[targetAccountId];
+      const targetSession = await self.CctVault.getSession(targetAccountId);
+      const data = await chrome.storage.local.get(["currentAccountId", "accounts", "chats"]);
 
       if (!targetSession || !Array.isArray(targetSession.cookies) || targetSession.cookies.length === 0) {
         sendResponse({
@@ -506,8 +505,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
               const org = pickActiveOrg(orgs, vaultedOrg && vaultedOrg.value);
               if (org && (org.uuid || org.id)) {
                 targetOrgId = org.uuid || org.id;
-                targetSession.orgId = targetOrgId;
-                await chrome.storage.local.set({ sessionVault: vault });
+                await self.CctVault.updateSession(targetAccountId, { orgId: targetOrgId });
               }
             }
           } catch (orgErr) {
@@ -610,6 +608,9 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           await clearVaultCookieRule();
         }
       }
+    }).catch((err) => {
+      // Anything that failed before the try above (e.g. reading the vault) still answers.
+      sendResponse({ ok: false, error: err && err.message ? err.message : String(err) });
     });
     return true;
   }
