@@ -1994,7 +1994,7 @@ function bindEvents() {
             toast.style.cssText = [
               "position:fixed", "bottom:12px", "left:50%", "transform:translateX(-50%)",
               "background:var(--glass-solid)", "color:var(--text)", "padding:8px 16px",
-              "border-radius:10px", "font-size:12px", "font-weight:600",
+              "border-radius:10px", "font-size:var(--fs-ui)", "font-weight:600",
               "border:1px solid var(--line-strong)", "z-index:9999",
               "pointer-events:none", "box-shadow:var(--shadow-pop)"
             ].join(";");
