@@ -562,30 +562,27 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             firstSeen: updatedAt || now,
             lastSeen: now,
             serverUpdatedAt: updatedAt || null,
-            sectionTimestamp: null,
-            sidebarOrder: 0,
-            orderSeenAt: now,
           };
         }
 
         // 4. Merge new chats into storage and sync
         const accounts = data.accounts || {};
-        const targetAccount = accounts[targetAccountId] || {
-          accountId: targetAccountId,
-          email: targetSession.email || null,
-          displayName: targetSession.email ? targetSession.email.split("@")[0] : "Claude Account",
-          firstSeen: now,
+        const targetAccount = {
+          ...(accounts[targetAccountId] || {
+            accountId: targetAccountId,
+            email: targetSession.email || null,
+            displayName: targetSession.email ? targetSession.email.split("@")[0] : "Claude Account",
+            firstSeen: now,
+          }),
           lastSeen: now,
         };
-        targetAccount.lastSeen = now;
-        accounts[targetAccountId] = targetAccount;
 
-        // Dual-write into local storage immediately
-        const localCurrentChats = data.chats || {};
-        const mergedLocalChats = { ...localCurrentChats, ...incomingChats };
-        await chrome.storage.local.set({
-          accounts: { ...accounts, [targetAccountId]: targetAccount },
-          chats: mergedLocalChats,
+        // Dual-write into local storage immediately. mergeChats keeps what is already
+        // stored for these chats (firstSeen, sidebar position, section bucket).
+        const localChats = data.chats || {};
+        await commitLocalChange({
+          accounts: diffRecords(accounts, { ...accounts, [targetAccountId]: targetAccount }),
+          chats: diffRecords(localChats, mergeChats(localChats, incomingChats)),
         });
 
         // Queue write via existing sync pipeline and await completion before responding
