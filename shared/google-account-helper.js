@@ -47,9 +47,50 @@
   const log = (...a) => console.log(CCT_GA, ...a);
   const warn = (...a) => console.warn(CCT_GA, ...a);
 
+  // Only act on Google flows that sign in to Claude. Without this, any OAuth consent
+  // screen showing the target email within the pendingOpen TTL (e.g. another site's
+  // "Sign in with Google") would be auto-approved.
+  if (!isClaudeOAuthFlow(location.href)) {
+    log("Not a Claude sign-in flow — leaving this page alone.");
+    return;
+  }
+
   log("Google account helper active for:", email, "| url:", location.pathname);
 
   // ─── Utilities ────────────────────────────────────────────────────────────
+
+  // The OAuth URL carries redirect_uri directly; account chooser / sign-in pages
+  // carry that OAuth URL inside their `continue` param.
+  function isClaudeOAuthFlow(href) {
+    let url;
+    try {
+      url = new URL(href);
+    } catch (_) {
+      return false;
+    }
+    for (let depth = 0; depth < 3 && url; depth++) {
+      const redirect = url.searchParams.get("redirect_uri");
+      if (redirect) return isClaudeRedirect(redirect);
+      const next = url.searchParams.get("continue");
+      try {
+        url = next ? new URL(next) : null;
+      } catch (_) {
+        url = null;
+      }
+    }
+    return false;
+  }
+
+  function isClaudeRedirect(redirect) {
+    // Google Identity Services popups use redirect_uri=storagerelay://https/claude.ai?id=…
+    const relay = redirect.match(/^storagerelay:\/\/https\/([^/?#]+)/i);
+    try {
+      const host = relay ? relay[1] : new URL(redirect).hostname;
+      return host.toLowerCase() === "claude.ai";
+    } catch (_) {
+      return false;
+    }
+  }
 
   function containsExactEmail(text, targetEmail) {
     const escaped = targetEmail.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");

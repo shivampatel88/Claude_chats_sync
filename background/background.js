@@ -166,6 +166,10 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
 // the right account on the chooser screen (or skip the chooser entirely).
 // The rule is removed immediately after login completes or is cancelled.
 const LOGIN_HINT_RULE_ID = 1001; // arbitrary stable ID for our single dynamic rule
+const LOGIN_HINT_URL_REGEX =
+  "^https://accounts\\.google\\.com/o/oauth2/[^?]*\\?(.*&)?redirect_uri=" +
+  "(https(%3A|:)(%2F|/){2}|storagerelay(%3A|:)(%2F|/){2}https(%2F|/))" +
+  "claude\\.ai(%2F|/|%3F|\\?|&|$)";
 
 let loginHintTimer = null;
 
@@ -193,8 +197,10 @@ async function setLoginHintRule(email) {
             },
           },
           condition: {
-            // Matches both the v2 and legacy Google OAuth endpoints.
-            urlFilter: "||accounts.google.com/o/oauth2/",
+            // v2 and legacy Google OAuth endpoints, only when redirect_uri returns to
+            // claude.ai (https or GIS storagerelay), so other sites' Google sign-ins
+            // are never handed the hint.
+            regexFilter: LOGIN_HINT_URL_REGEX,
             excludedInitiatorDomains: ["accounts.google.com"],
             resourceTypes: ["main_frame", "sub_frame"],
           },
