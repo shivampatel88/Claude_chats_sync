@@ -172,10 +172,18 @@ function startFakeClaude(tmp) {
 function fakeGoogle(req, res, log) {
   const url = new URL(req.url, "https://accounts.google.com");
   const redirect = url.searchParams.get("redirect_uri") || "";
-  if (url.pathname === "/approve") {
-    log.push({ at: Date.now(), google: "approved", redirect });
+  if (url.pathname === "/approve" || url.pathname === "/chose") {
+    log.push({ at: Date.now(), google: url.pathname === "/approve" ? "approved" : "chose", redirect });
     res.writeHead(204);
     return res.end();
+  }
+  if (url.pathname.startsWith("/v3/signin/")) {
+    // Google's current account chooser: one tile per signed-in Google account.
+    log.push({ at: Date.now(), google: "chooser" });
+    res.writeHead(200, { "Content-Type": "text/html" });
+    return res.end(`<!doctype html><title>Choose an account</title><ul>
+      <li data-authuser="0" onclick="fetch('/chose')">${ACCOUNTS.B.email}</li>
+      <li data-authuser="1">someone.else@example.com</li></ul>`);
   }
   log.push({ at: Date.now(), google: "consent", redirect, loginHint: url.searchParams.get("login_hint") });
   res.writeHead(200, { "Content-Type": "text/html" });
@@ -544,6 +552,15 @@ async function run() {
     const claude = await signIn("https://claude.ai/login/google-auth");
     check("Claude's Google sign-in gets login_hint for B", claude.loginHint === ACCOUNTS.B.email, `login_hint=${claude.loginHint}`);
     check("Claude's Google sign-in is auto-continued", claude.approved, "Continue was not clicked");
+
+    await tabCdp.evaluate(`location.href = "https://claude.ai/login"; true`);
+    await waitFor("claude.ai login page", () => tabCdp.evaluate(`location.pathname === "/login" && document.readyState === "complete"`));
+    const chooserAt = Date.now();
+    const claudeAuthUrl = `https://accounts.google.com/o/oauth2/v2/auth?client_id=1.apps.googleusercontent.com&response_type=code&redirect_uri=${encodeURIComponent("https://claude.ai/login/google-auth")}`;
+    await tabCdp.evaluate(`location.href = ${JSON.stringify(`https://accounts.google.com/v3/signin/accountchooser?continue=${encodeURIComponent(claudeAuthUrl)}&flowName=GeneralOAuthFlow`)}; true`);
+    await waitFor("account chooser", async () => log.find((r) => r.google === "chooser" && r.at >= chooserAt)).catch(() => null);
+    await sleep(3000);
+    check("Google's account chooser (/v3/signin) picks B for Claude's sign-in", log.some((r) => r.google === "chose" && r.at >= chooserAt), "no account tile was clicked");
 
     // ── Switching accounts through the vault only touches Claude's cookies ──
     const restored = await popupCdp.evaluate(`restoreSessionViaSw("${accB}")`);
