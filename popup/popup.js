@@ -213,11 +213,6 @@ function syncSet(values) {
   return chrome.storage.sync.set(values);
 }
 
-function syncRemove(keys) {
-  if (!hasSyncApi()) return Promise.resolve();
-  return chrome.storage.sync.remove(keys);
-}
-
 // Render a chat timestamp in Claude's own display style:
 //   < 1 hour  : "11 minutes ago"
 //   < 24 hours: "3 hours ago"
@@ -2591,31 +2586,33 @@ function bindEvents() {
       e.stopPropagation();
       clearConfirmModal.style.display = "none";
 
-      const synced = await readSyncedData();
-      const staleKeys = [];
-      for (let i = 0; i < Number(synced.meta.chatChunkCount || 0); i++) {
-        staleKeys.push(`${SYNC_KEYS.chatPrefix}${i}`, `${SYNC_KEYS.chatPrefix}${i}_a`, `${SYNC_KEYS.chatPrefix}${i}_b`);
-      }
       const allLocal = await storageGet(null);
       const dynamicIndexKeys = Object.keys(allLocal).filter(
         (k) => k.startsWith("searchIndex") || k.startsWith("embeddingIndex")
       );
-      await chrome.storage.local.remove([
-        STORAGE_KEYS.accounts,
-        STORAGE_KEYS.chats,
-        STORAGE_KEYS.currentAccountId,
-        STORAGE_KEYS.syncStatus,
-        "lastKnownEmail",
-        "lastKnownOrgId",
-        "deletedAccountIds",
-        "deletedChatIds",
-        "starredChatIds",
-        "indexingQueue",
-        "sessionVault",
-        "cct_diag_v1",
-        ...dynamicIndexKeys,
-      ]);
-      await syncRemove([SYNC_KEYS.accounts, SYNC_KEYS.meta, SYNC_KEYS.deletedAccounts, ...staleKeys]);
+      // The worker clears local data, synced data and the session vault through the
+      // writers that own them, so a sync already on its way can't restore them.
+      const cleared = await chrome.runtime.sendMessage({
+        type: "CLEAR_TRACKED_DATA",
+        localKeys: [
+          STORAGE_KEYS.accounts,
+          STORAGE_KEYS.chats,
+          STORAGE_KEYS.currentAccountId,
+          STORAGE_KEYS.syncStatus,
+          "lastKnownEmail",
+          "lastKnownOrgId",
+          "deletedAccountIds",
+          "deletedChatIds",
+          "starredChatIds",
+          "indexingQueue",
+          "cct_diag_v1",
+          ...dynamicIndexKeys,
+        ],
+      });
+      if (!cleared || !cleared.ok) {
+        alert(`Could not clear tracked data: ${(cleared && cleared.error) || "no response"}`);
+        return;
+      }
 
       await storageSet({ rescrapeRequested: Date.now() });
 

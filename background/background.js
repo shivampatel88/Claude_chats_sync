@@ -328,6 +328,27 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return true;
   }
 
+  // CLEAR_TRACKED_DATA: the popup's "Clear tracked data". Each part goes through the
+  // writer that owns it, so no write already in flight can land after the clear.
+  if (message.type === "CLEAR_TRACKED_DATA") {
+    (async () => {
+      const clearLocal = () => chrome.storage.local.remove(message.localKeys || []);
+      const localCleared = localWriteMutex.then(clearLocal, clearLocal);
+      localWriteMutex = localCleared.catch(() => {});
+      await localCleared;
+
+      const syncCleared = await new Promise((resolve) => {
+        syncQueue.push({ clear: true, resolve });
+        processQueue();
+      });
+      if (!syncCleared.ok) throw new Error(syncCleared.error);
+
+      await withVaultLock(() => self.CctVault.clearVault());
+      sendResponse({ ok: true });
+    })().catch((err) => sendResponse({ ok: false, error: err && err.message ? err.message : String(err) }));
+    return true;
+  }
+
   // TOMBSTONE_ACCOUNT
   if (message.type === "TOMBSTONE_ACCOUNT") {
     const { accountId } = message;
@@ -518,13 +539,15 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           return;
         }
 
-        // 3. Fetch conversations from Claude REST API
-        const convRes = await fetchWithTimeout(
-          `https://claude.ai/api/organizations/${targetOrgId}/chat_conversations?limit=100`,
-          { credentials, headers: { Accept: "application/json" } }
+        // 3. Fetch conversations from Claude REST API (every page)
+        const { response: convRes, conversations: rawConvs } = await fetchAllConversations((offset) =>
+          fetchWithTimeout(
+            `https://claude.ai/api/organizations/${targetOrgId}/chat_conversations?limit=100&offset=${offset}`,
+            { credentials, headers: { Accept: "application/json" } }
+          )
         );
 
-        if (convRes.status === 401 || convRes.status === 403) {
+        if (convRes && (convRes.status === 401 || convRes.status === 403)) {
           await self.CctVault.markSessionExpired(targetAccountId);
           sendResponse({
             ok: false,
@@ -534,15 +557,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           return;
         }
 
-        if (!convRes.ok) {
+        if (!rawConvs) {
           sendResponse({ ok: false, error: `Claude API returned status ${convRes.status}` });
           return;
         }
-
-        const convData = await convRes.json();
-        const rawConvs = Array.isArray(convData)
-          ? convData
-          : convData.conversations || convData.chat_conversations || [];
 
         const incomingChats = {};
         const now = Date.now();
@@ -698,43 +716,51 @@ async function processQueue() {
   bgLog(`🔄 processQueue: processing ${batch.length} item(s)`);
 
   try {
-    const synced = await readSyncedData();
-    let currentAccounts = { ...synced.accounts };
-    let currentChats = { ...synced.chats };
-    let currentDeleted = { ...synced.deletedAccounts };
+    // A clear supersedes every write queued before it: that is the data being cleared.
+    const clearAt = batch.map((item) => Boolean(item.clear)).lastIndexOf(true);
+    if (clearAt >= 0) await clearSyncedData();
+    const writes = batch.slice(clearAt + 1);
 
-    for (const item of batch) {
-      currentDeleted = mergeDeletedAccounts(
-        currentDeleted,
-        item.deletedAccounts,
-      );
-      currentAccounts = mergeAccounts(
-        currentAccounts,
-        item.accounts,
-        currentDeleted,
-      );
-      currentChats = mergeChats(currentChats, item.chats, currentDeleted);
-      if (item.deletedChatIds) {
-        for (const id of item.deletedChatIds) {
-          delete currentChats[id];
+    let prunedCount = 0;
+    if (writes.length > 0) {
+      const synced = await readSyncedData();
+      let currentAccounts = { ...synced.accounts };
+      let currentChats = { ...synced.chats };
+      let currentDeleted = { ...synced.deletedAccounts };
+
+      for (const item of writes) {
+        currentDeleted = mergeDeletedAccounts(
+          currentDeleted,
+          item.deletedAccounts,
+        );
+        currentAccounts = mergeAccounts(
+          currentAccounts,
+          item.accounts,
+          currentDeleted,
+        );
+        currentChats = mergeChats(currentChats, item.chats, currentDeleted);
+        if (item.deletedChatIds) {
+          for (const id of item.deletedChatIds) {
+            delete currentChats[id];
+          }
         }
       }
+
+      currentDeleted = gcTombstones(
+        currentDeleted,
+        currentAccounts,
+        currentChats,
+      );
+
+      prunedCount = await doSyncWrite(
+        currentAccounts,
+        currentChats,
+        currentDeleted,
+      );
+      bgLog(
+        `🔄 processQueue done — accounts: ${Object.keys(currentAccounts).length}, chats: ${Object.keys(currentChats).length}, pruned: ${prunedCount}`,
+      );
     }
-
-    currentDeleted = gcTombstones(
-      currentDeleted,
-      currentAccounts,
-      currentChats,
-    );
-
-    const prunedCount = await doSyncWrite(
-      currentAccounts,
-      currentChats,
-      currentDeleted,
-    );
-    bgLog(
-      `🔄 processQueue done — accounts: ${Object.keys(currentAccounts).length}, chats: ${Object.keys(currentChats).length}, pruned: ${prunedCount}`,
-    );
 
     for (const item of batch) {
       if (typeof item.resolve === "function") {
@@ -753,6 +779,18 @@ async function processQueue() {
     syncInProgress = false;
     processQueue();
   }
+}
+
+// "Clear tracked data": removes the synced accounts and chats but keeps the account
+// deletion tombstones, so accounts deleted on other profiles can't come back from them.
+async function clearSyncedData() {
+  const header = await chrome.storage.sync.get([SYNC_KEYS.meta]);
+  const chunkCount = Number((header[SYNC_KEYS.meta] || {}).chatChunkCount || 0);
+  const keys = [SYNC_KEYS.accounts, SYNC_KEYS.meta];
+  for (let i = 0; i < chunkCount; i++) {
+    keys.push(`${SYNC_KEYS.chatPrefix}${i}`, `${SYNC_KEYS.chatPrefix}${i}_a`, `${SYNC_KEYS.chatPrefix}${i}_b`);
+  }
+  await chrome.storage.sync.remove(keys);
 }
 
 async function doSyncWrite(accounts, chats, deletedAccounts) {

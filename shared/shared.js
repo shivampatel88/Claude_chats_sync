@@ -76,6 +76,30 @@ function stableStringify(obj) {
   );
 }
 
+// Claude's conversation list is paged (and the server may return fewer than `limit` per
+// page). Reads every page via fetchPage(offset). Stops on an empty page or one with
+// nothing new, so an API that ignored `offset` can't loop; maxPages is a last guard.
+// Resolves { conversations } or, on a failed page, { response } for the caller to handle.
+async function fetchAllConversations(fetchPage, maxPages = 50) {
+  const conversations = [];
+  const seen = new Set();
+  for (let page = 0; page < maxPages; page++) {
+    const response = await fetchPage(conversations.length);
+    if (!response.ok) return { response, conversations: null };
+    const data = await response.json();
+    const batch = Array.isArray(data) ? data : data.conversations || data.chat_conversations || [];
+    const fresh = batch.filter((c) => {
+      const id = c.uuid || c.id;
+      if (!id || seen.has(id)) return false;
+      seen.add(id);
+      return true;
+    });
+    if (fresh.length === 0) break;
+    conversations.push(...fresh);
+  }
+  return { response: null, conversations };
+}
+
 // The org whose chats claude.ai is showing is the one in its lastActiveOrg cookie, which
 // is also what the session vault checks against. Users in several orgs (e.g. personal +
 // team) would otherwise be tracked under an org other than the one in their sidebar.

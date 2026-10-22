@@ -1214,18 +1214,16 @@
     if (!orgId) return null;
     cctLog(`📡 Fetching conversations for org ${orgId}…`);
     try {
-      const res = await fetch(
-        `https://claude.ai/api/organizations/${orgId}/chat_conversations?limit=100`,
-        { credentials: "include", headers: { Accept: "application/json" } },
+      const { response, conversations: convs } = await fetchAllConversations((offset) =>
+        fetch(
+          `https://claude.ai/api/organizations/${orgId}/chat_conversations?limit=100&offset=${offset}`,
+          { credentials: "include", headers: { Accept: "application/json" } },
+        ),
       );
-      if (!res.ok) {
-        cctWarn("📡 chat_conversations returned", res.status);
+      if (!convs) {
+        cctWarn("📡 chat_conversations returned", response.status);
         return null;
       }
-      const data = await res.json();
-      const convs = Array.isArray(data)
-        ? data
-        : data.conversations || data.chat_conversations || [];
       const result = convs
         .map((c) => ({
           chatId: c.uuid || c.id,
