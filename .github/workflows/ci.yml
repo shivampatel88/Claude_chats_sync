@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  checks:
+    name: Lint, types, unit tests, build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm run check:version
+      - run: npm test
+      # dist/ is committed (manifest.json loads it directly), so it must match src/.
+      - name: dist/ is up to date with src/
+        run: npm run build && git diff --exit-code -- dist
+
+  e2e:
+    name: End-to-end (Edge, real extension)
+    # Google Chrome 137+ ignores --load-extension; Windows runners ship Microsoft Edge,
+    # and Git Bash provides the openssl the fake claude.ai server uses for its cert.
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run test:e2e

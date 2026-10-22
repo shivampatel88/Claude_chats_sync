@@ -197,7 +197,7 @@ Pre-compiled production bundles are tracked in `dist/`, allowing immediate insta
 
 ### Option 2: Build from Source
 
-**Prerequisites**: Node.js 18+ and npm.
+**Prerequisites**: Node.js 22+ and npm.
 
 1. **Clone and install dependencies**:
    ```bash
@@ -213,6 +213,15 @@ Pre-compiled production bundles are tracked in `dist/`, allowing immediate insta
    *Compiles modules in `src/` into standalone browser bundles in `dist/` using esbuild.*
 
 3. **Load into Chrome**: Follow steps 2–5 from Option 1 above.
+
+4. **Run the checks** (Node.js 22+; CI runs all of these on every push and pull request):
+   ```bash
+   npm run lint          # ESLint across the extension, tests and scripts
+   npm run typecheck     # tsc --strict over src/
+   npm test              # unit tests: storage merging, org selection, hybrid search scoring
+   npm run test:e2e      # loads the real extension in headless Microsoft Edge against a
+                         # local fake claude.ai / Google / Gemini (needs Edge and openssl)
+   ```
 
 ---
 
