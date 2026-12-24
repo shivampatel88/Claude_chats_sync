@@ -470,6 +470,25 @@ async function restoreSessionViaSw(accountId) {
   return { ok: false, error: "Vault unavailable" };
 }
 
+// Claude tabs that are already open still show the previous account's sidebar and would
+// save it under the new account. Call this before opening a new tab, so that one isn't reloaded.
+async function reloadClaudeTabs() {
+  const tabs = await chrome.tabs.query({ url: "https://claude.ai/*" });
+  for (const tab of tabs) {
+    chrome.tabs.reload(tab.id).catch(() => {}); // the tab may have just been closed
+  }
+}
+
+// The indexer stops once its queue is gone. Call this before deleting an account's index,
+// or a scan that is still running writes some of it back. The queue is read fresh because
+// it may have moved on to another account.
+async function stopIndexing(accountId) {
+  const { indexingQueue: q } = await storageGet(["indexingQueue"]);
+  if (q && q.accountId === accountId) {
+    await chrome.storage.local.remove(["indexingQueue"]);
+  }
+}
+
 async function updateVaultStatusUI(account) {
   const vaultContainer = document.getElementById("vaultStatusContainer");
   if (!vaultContainer || !account) return;
@@ -606,6 +625,7 @@ async function updateVaultStatusUI(account) {
             pendingOpen: null,
           });
           chrome.runtime.sendMessage({ type: "CLEAR_LOGIN_HINT" }).catch(() => {});
+          await reloadClaudeTabs();
           chrome.tabs.create({ url: "https://claude.ai/chats" });
           window.close();
           return;
@@ -630,6 +650,7 @@ async function updateVaultStatusUI(account) {
         },
       });
       await clearClaudeSession();
+      await reloadClaudeTabs();
       if (account.email) {
         chrome.runtime.sendMessage({ type: "SET_LOGIN_HINT", email: account.email }).catch(() => {});
       }
@@ -742,15 +763,13 @@ async function updateIndexStatusUI(account) {
           (id) => id !== account.accountId,
         );
         await persistData();
+        await stopIndexing(account.accountId);
         if (window.deleteChatContentForAccount) {
           await window.deleteChatContentForAccount(account.accountId);
         }
         // Phase B: also clear embeddings for this account
         if (window.deleteEmbeddingsForAccount) {
           await window.deleteEmbeddingsForAccount(account.accountId);
-        }
-        if (q && q.accountId === account.accountId) {
-          await chrome.storage.local.remove(["indexingQueue"]);
         }
         if (window.buildSearchIndex) {
           searchIndexHandle = await window.buildSearchIndex();
@@ -989,10 +1008,7 @@ function renderFilters() {
             if (res && res.ok) {
                 state.currentAccountId = accountId;
                 await storageSet({ currentAccountId: accountId, pendingOpen: null });
-                const tabs = await chrome.tabs.query({ url: "https://claude.ai/*" });
-                for (const tab of tabs) {
-                  chrome.tabs.reload(tab.id);
-                }
+                await reloadClaudeTabs();
                 await reloadData();
                 render();
               } else {
@@ -1161,6 +1177,7 @@ async function openChat(chat) {
           pendingOpen: null,
         });
         chrome.runtime.sendMessage({ type: "CLEAR_LOGIN_HINT" }).catch(() => {});
+        await reloadClaudeTabs();
         chrome.tabs.create({ url: chat.url });
         return;
       }
@@ -1195,6 +1212,7 @@ async function openChat(chat) {
     // This is the only reliable logout — URL parameters like ?from=logout are
     // ignored by Claude's server; it just redirects the still-logged-in user back.
     await clearClaudeSession();
+    await reloadClaudeTabs();
     // Layer 2: install the login_hint DNR rule so Google pre-selects the target
     // account when the OAuth redirect fires. Rule is removed after login completes.
     if (chatAccount.email) {
@@ -1502,6 +1520,8 @@ function renderChats() {
         })
         .catch((err) => {
           console.warn("Semantic search failed:", err);
+          // As above: a late failure must not overwrite the results of a newer search.
+          if (state.query.trim() !== queryRaw || state.activeAccountId !== activeAccountAtTrigger || state.searchMode !== searchModeAtTrigger) return;
           const isRateLimit = String(err).includes('RATE_LIMITED') || String(err).includes('429');
           summary.textContent = isRateLimit
             ? "Semantic search paused (Rate Limited). Showing keyword results."
@@ -1528,7 +1548,8 @@ function renderChats() {
         });
     }
 
-    if (state.searchMode !== "semantic") {
+    // Also when semantic search can't run: no request was sent, so nothing would replace "Searching...".
+    if (state.searchMode !== "semantic" || !isSemanticPossible) {
       const findChat = (sid) => {
         if (state.chats[sid]) return state.chats[sid];
         const chatId = sid.includes(':') ? sid.split(':')[1] : sid;
@@ -1572,6 +1593,10 @@ function renderChats() {
   _renderChatListItems(list, summary, allChats);
   if (queryRaw && searchIndexHandle && window.searchContent && state.searchMode === "hybrid" && isSemanticPossible) {
     summary.textContent = summary.textContent.replace(" (Hybrid ⚡)", " (Searching semantically...)");
+  }
+  if (queryRaw && searchIndexHandle && window.searchContent && state.searchMode === "semantic" && !isSemanticPossible) {
+    summary.textContent = summary.textContent.replace(" (Semantic ⚡)", " (Text). Semantic search needs a Gemini API key in settings.");
+    summary.classList.add("rate-limit-warning");
   }
 }
 
@@ -2213,6 +2238,7 @@ function bindEvents() {
       });
       rememberStored(accounts, chats);
 
+      await stopIndexing(account.accountId);
       if (window.deleteChatContentForAccount) {
         await window.deleteChatContentForAccount(account.accountId);
       }
@@ -2372,6 +2398,8 @@ function bindEvents() {
       e.stopPropagation();
       clearConfirmModal.style.display = "none";
 
+      // Stop any running scan first, so it can't add index keys after they are listed here.
+      await chrome.storage.local.remove(["indexingQueue"]);
       const allLocal = await storageGet(null);
       const dynamicIndexKeys = Object.keys(allLocal).filter(
         (k) => k.startsWith("searchIndex") || k.startsWith("embeddingIndex")
@@ -2569,6 +2597,7 @@ function bindEvents() {
           const enabled = (searchMode !== "text");
           state.semanticSettings = { enabled, apiKey: enteredKey };
           await storageSet({ semanticSettings: state.semanticSettings });
+          renderChats(); // a search waiting for a key can run semantically now
 
           if (status) {
             status.textContent = "✓ Active";

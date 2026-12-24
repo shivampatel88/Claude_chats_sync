@@ -625,20 +625,29 @@ input {
   padding: 2px 8px 14px;
   border-top: none;
 }
-.chat-list::-webkit-scrollbar {
+.chat-list::-webkit-scrollbar,
+.semantic-drawer::-webkit-scrollbar {
   width: 4px;
 }
 
-.chat-list::-webkit-scrollbar-track {
+.chat-list::-webkit-scrollbar-track,
+.semantic-drawer::-webkit-scrollbar-track {
   background: transparent;
 }
 
-.chat-list::-webkit-scrollbar-thumb {
+/* Keep the thumb clear of the drawer's rounded corners. */
+.semantic-drawer::-webkit-scrollbar-track {
+  margin: 14px 0;
+}
+
+.chat-list::-webkit-scrollbar-thumb,
+.semantic-drawer::-webkit-scrollbar-thumb {
   background: rgb(var(--ink) / 0.1);
   border-radius: 99px;
 }
 
-.chat-list::-webkit-scrollbar-thumb:hover {
+.chat-list::-webkit-scrollbar-thumb:hover,
+.semantic-drawer::-webkit-scrollbar-thumb:hover {
   background: rgb(var(--ink) / 0.2);
 }
 
@@ -1132,7 +1141,9 @@ button.section-header-collapsible[aria-expanded="true"] .section-chevron {
   background: var(--pane);
   border: none;
   border-radius: 16px;
-  overflow: hidden;
+  /* The popup can't grow past 600px: scroll in here so the chat list keeps a few rows. */
+  max-height: 300px;
+  overflow: hidden auto;
   box-shadow: var(--rim-light), var(--shadow-pop);
   animation: slideDown 0.18s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
@@ -1343,6 +1354,8 @@ button.section-header-collapsible[aria-expanded="true"] .section-chevron {
   border: none;
   border-radius: 0;
   padding: 4px 0;
+  /* Rebuilt on every scan refresh: hold the height so a scrolled drawer doesn't jump. */
+  min-height: 34px;
 }
 
 .index-status span {
