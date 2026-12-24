@@ -51,3 +51,6 @@ yarn-error.log*
 
 # ── Analysis bundles ──────────────────────────────────────────────────
 codebase_analysis_bundle.txt
+
+# Local before/after UI comparison shots
+/before-after/
