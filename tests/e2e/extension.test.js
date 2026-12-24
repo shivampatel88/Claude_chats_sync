@@ -27,6 +27,17 @@
 // returns to claude.ai must get login_hint and be auto-continued; one that returns
 // to another site must get neither.
 //
+// Then one fresh start (empty storage, new tabs) per regression scenario:
+//   - Restoring a dead saved session fails and leaves the browser logged in as before.
+//   - "Clear tracked data" during a vault sync of B leaves no chat of B behind.
+//   - Turning message search off mid-scan leaves no queue and no indexed text.
+//   - Opening B's chat from the popup reloads the tab showing A, and never files A's
+//     chats under B.
+//   - Email addresses in messages and chat titles never become the account's email.
+//   - A scan tracks and indexes conversations the sidebar doesn't show, and they are
+//     still indexed after the popup is opened again.
+//   - Semantic mode without an API key shows keyword results.
+//
 // Usage: node tests/e2e/extension.test.js [--ext <extension dir>]
 //        CCT_E2E_DEBUG=1 also turns on the extension's dev-mode logs and streams the console.
 // Needs Node 22+, openssl on PATH, and Microsoft Edge (override with CHROME_PATH).
@@ -49,9 +60,11 @@ const SERVER_PORT = 8443;
 const DEBUG_PORT = 9339;
 const SYNC_WINDOW_MS = 4000;
 const CONTENT_DELAY_MS = 1000; // slow chat-content responses so two indexing tabs overlap
+const SLOW_CONTENT_DELAY_MS = 4000; // long enough to turn message search off during a fetch
+const INDEX_DELAY_MS = 2500; // delayMs between two chats in search-indexer.ts
 const TAB_SYNC_INTERVAL_MS = 30000; // MIN_SYNC_INTERVAL_MS in content-script.js
 const CDP_TIMEOUT_MS = 60000;
-const RUN_TIMEOUT_MS = 6 * 60 * 1000;
+const RUN_TIMEOUT_MS = 9 * 60 * 1000;
 const DEBUG = Boolean(process.env.CCT_E2E_DEBUG);
 const EXTENSION_NAME = JSON.parse(fs.readFileSync(path.join(EXT_DIR, "manifest.json"), "utf8")).name;
 const PAGE_SIZE = 2; // the fake caps conversation pages well below the requested limit
@@ -84,6 +97,10 @@ const CHATS = {
 };
 // In A's conversation list but not yet in the sidebar; the test adds it to one tab's DOM.
 const A_EXTRA = ["a0000000-0000-4000-8000-000000000003", "Alpha extra"];
+// A page of A's whose sidebar has a chat title with someone else's email address in it.
+const EMAIL_PAGE = "/chat/a0000000-0000-4000-8000-00000000000e";
+const TITLE_EMAIL = "dave@example.com";
+const MESSAGE_EMAIL = "carol@example.com";
 const apiChats = (who) => (who === "A" ? [...CHATS.A, A_EXTRA] : CHATS[who]);
 // Same derivation as content-script.js / session-vault.js.
 const accountIdOf = (org) => `acc_org_${org.replace(/[^a-z0-9]/gi, "").slice(0, 16)}`;
@@ -99,6 +116,8 @@ async function waitFor(label, fn, timeoutMs = 20000) {
     await sleep(250);
   }
 }
+
+let contentDelayMs = CONTENT_DELAY_MS;
 
 // ─── Fake claude.ai ─────────────────────────────────────────────────────────
 
@@ -154,7 +173,7 @@ function startFakeClaude(tmp) {
     if (content) {
       const owner = Object.keys(ACCOUNTS).find((k) => ACCOUNTS[k].org === content[1]);
       if (!who || who !== owner) return json(403, {});
-      await sleep(CONTENT_DELAY_MS);
+      await sleep(contentDelayMs);
       const title = (apiChats(who).find(([id]) => id === content[2]) || [])[1];
       if (!title) return json(404, {});
       return json(200, { chat_messages: [{ sender: "human", text: `About ${title}` }, { sender: "assistant", text: `Notes on ${title}` }] });
@@ -163,8 +182,10 @@ function startFakeClaude(tmp) {
 
     // Any page: a minimal Claude-like shell with the logged-in account's sidebar.
     const links = (who ? CHATS[who] : []).map(([id, title]) => `<a href="/chat/${id}">${title}</a>`).join("");
+    const emailLink = url.pathname === EMAIL_PAGE ? `<a href="${EMAIL_PAGE}">Reply to ${TITLE_EMAIL}</a>` : "";
+    const emailMessage = emailLink && `<div data-testid="user-message">Please write to ${MESSAGE_EMAIL}</div>`;
     res.writeHead(200, { "Content-Type": "text/html" });
-    res.end(`<!doctype html><title>Claude</title><nav>${links}</nav><main>fake claude.ai</main>`);
+    res.end(`<!doctype html><title>Claude</title><nav>${links}${emailLink}</nav><main>fake claude.ai${emailMessage}</main>`);
   });
 
   return new Promise((resolve) => server.listen(SERVER_PORT, "127.0.0.1", () => resolve({ server, log })));
@@ -274,9 +295,52 @@ function findBrowser() {
   return found;
 }
 
+// ─── Temp profile ───────────────────────────────────────────────────────────
+
+// Waits for the browser to let go of the profile, then deletes it. Never silent on
+// failure: a profile left behind is something the person running this should know about.
+async function removeProfile(browser, tmp) {
+  if (browser.exitCode === null && browser.signalCode === null) {
+    const exited = new Promise((resolve) => browser.once("exit", resolve));
+    browser.kill();
+    await Promise.race([exited, sleep(5000)]);
+  }
+  try {
+    // Child processes can hold files for a moment after the main process is gone.
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
+  } catch (err) {
+    console.error(`WARNING: could not delete the test profile, delete it by hand: ${tmp} (${err.code})`);
+  }
+}
+
+// True if the browser signed the test profile into someone's account or turned sync on.
+function profileIsPersonal(tmp) {
+  const prefs = JSON.parse(fs.readFileSync(path.join(tmp, "profile", "Default", "Preferences"), "utf8"));
+  return Boolean((prefs.account_info || []).length || (prefs.sync || {}).has_been_enabled);
+}
+
+// Profiles left by runs that were killed before their own cleanup. A running browser
+// holds <profile>/lockfile open, so a profile whose lockfile can't be deleted is in use.
+function removeStaleProfiles() {
+  for (const name of fs.readdirSync(os.tmpdir())) {
+    if (!name.startsWith("cct-e2e-")) continue;
+    const dir = path.join(os.tmpdir(), name);
+    try {
+      if (Date.now() - fs.statSync(dir).mtimeMs < RUN_TIMEOUT_MS) continue;
+      fs.rmSync(path.join(dir, "profile", "lockfile"), { force: true });
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+    } catch (err) {
+      console.error(`WARNING: left ${dir} in place (${err.code})`);
+    }
+  }
+}
+
+let cleanUp = async () => {}; // set once the browser is running; also used by the run timeout
+
 // ─── The test ───────────────────────────────────────────────────────────────
 
 async function run() {
+  removeStaleProfiles();
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "cct-e2e-"));
   const { server, log } = await startFakeClaude(tmp);
   const browser = spawn(findBrowser(), [
@@ -284,15 +348,24 @@ async function run() {
     `--remote-debugging-port=${DEBUG_PORT}`,
     `--user-data-dir=${path.join(tmp, "profile")}`,
     `--load-extension=${EXT_DIR}`,
+    // Edge signs a fresh profile into the Windows user's Microsoft account and syncs their
+    // real extensions, passwords and tabs into it. These flags and the ms* features below stop that.
+    `--disable-extensions-except=${EXT_DIR}`,
+    "--disable-sync",
+    "--disable-background-networking",
+    "--disable-component-extensions-with-background-pages",
     `--host-resolver-rules=MAP claude.ai 127.0.0.1:${SERVER_PORT}, MAP accounts.google.com 127.0.0.1:${SERVER_PORT}, MAP generativelanguage.googleapis.com 127.0.0.1:${SERVER_PORT}`,
     "--ignore-certificate-errors",
     "--no-first-run",
     // Keep every test window visible; headless otherwise sometimes marks one occluded.
     "--disable-backgrounding-occluded-windows",
-    "--disable-features=CalculateNativeWinOcclusion",
+    // One flag only: Chromium ignores all but the last --disable-features. Unknown names are
+    // ignored silently, so profileIsPersonal() checks that the sign-in one still works.
+    "--disable-features=CalculateNativeWinOcclusion,msImplicitSignin,msSeamlessWebToBrowserSignIn",
     ...(DEBUG ? ["--enable-logging=stderr", "--v=0"] : []),
     "about:blank",
   ], { stdio: ["ignore", "ignore", DEBUG ? "pipe" : "ignore"] });
+  cleanUp = () => removeProfile(browser, tmp);
   if (DEBUG) {
     browser.stderr.on("data", (chunk) => {
       for (const line of String(chunk).split("\n")) if (/CONSOLE|Uncaught/.test(line)) console.log("  [browser]", line.slice(0, 300));
@@ -307,11 +380,15 @@ async function run() {
     const version = await waitFor("DevTools endpoint", () => devtools("/json/version"));
     const browserCdp = await cdpConnect(version.webSocketDebuggerUrl);
 
-    // Log the browser in as A.
-    await browserCdp.send("Storage.setCookies", {
+    const logInAsA = () => browserCdp.send("Storage.setCookies", {
       cookies: [
         { name: "sessionKey", value: ACCOUNTS.A.session, domain: ".claude.ai", path: "/", secure: true, httpOnly: true },
         { name: "lastActiveOrg", value: ACCOUNTS.A.org, domain: ".claude.ai", path: "/", secure: true },
+      ],
+    });
+    await logInAsA();
+    await browserCdp.send("Storage.setCookies", {
+      cookies: [
         // Other Anthropic sites' sessions, which switching Claude accounts must not touch.
         { name: "consoleSession", value: "console-1", domain: "console.anthropic.com", path: "/", secure: true, httpOnly: true },
         { name: "ajs_anonymous_id", value: "anon-1", domain: ".anthropic.com", path: "/", secure: true },
@@ -353,6 +430,11 @@ async function run() {
 
     // A second claude.ai window, also logged in as A. Its first scrape syncs at once;
     // its next sync is throttled to TAB_SYNC_INTERVAL_MS after that.
+    const tab1Ids = await swCdp.evaluate(`chrome.tabs.query({ url: "https://claude.ai/*" }).then((tabs) => tabs.map((t) => t.id))`);
+    // Which tab asked the worker to sync, and when.
+    await swCdp.evaluate(`self.__tabSyncs = []; chrome.runtime.onMessage.addListener((message, sender) => {
+      if (message.type === "SYNC_DATA" && sender.tab) self.__tabSyncs.push({ tabId: sender.tab.id, at: Date.now() });
+    }); true`);
     const tab2OpenedAt = Date.now();
     const { targetId: tab2Id } = await browserCdp.send("Target.createTarget", { url: "https://claude.ai/", newWindow: true });
     const tab2Target = await waitFor("second claude.ai window", async () => (await devtools("/json/list")).find((t) => t.id === tab2Id));
@@ -361,6 +443,8 @@ async function run() {
       swCdp.evaluate(`chrome.storage.local.get("syncStatus").then(d => d.syncStatus && d.syncStatus.updatedAt > ${tab2OpenedAt} && d.syncStatus.updatedAt)`),
     );
 
+    const tab2ChromeId = await swCdp.evaluate(`chrome.tabs.query({ url: "https://claude.ai/*" }).then((tabs) => tabs.map((t) => t.id).find((id) => !${JSON.stringify(tab1Ids)}.includes(id)))`);
+
     // Own window: a real popup doesn't hide the page under it, and hidden tabs don't scrape or index.
     const { targetId: popupId } = await browserCdp.send("Target.createTarget", { url: `chrome-extension://${extId}/popup/popup.html`, newWindow: true });
     const popup = await waitFor("popup page", async () => (await devtools("/json/list")).find((t) => t.id === popupId));
@@ -368,12 +452,17 @@ async function run() {
     await waitFor("popup to load account A", () => popupCdp.evaluate(`typeof state !== "undefined" && !!state.accounts["${accA}"] && state.currentAccountId === "${accA}"`));
 
     // ── Concurrent writers: a tab's pending sync vs. a rename in the popup ──
+    // Opening the popup's window can still mark the second one hidden, and hidden tabs don't scrape.
+    await waitFor("second window to be visible", async () => {
+      await tab2Cdp.send("Page.bringToFront");
+      return tab2Cdp.evaluate("!document.hidden");
+    }).catch(() => null);
     // The second window discovers a new chat, which schedules its next sync.
     await tab2Cdp.evaluate(`document.querySelector("nav").insertAdjacentHTML("beforeend", '<a href="/chat/${A_EXTRA[0]}">${A_EXTRA[1]}</a>'); true`);
     const extraStored = () => swCdp.evaluate(`chrome.storage.local.get("chats").then(d => !!(d.chats || {})["${accA}:${A_EXTRA[0]}"])`);
-    await waitFor("second window to store the new chat", extraStored).catch(() => null);
+    const extraFound = await waitFor("second window to store the new chat", extraStored).catch(() => false);
     await sleep(3000); // the popup and the other window write meanwhile
-    check("a chat found by one window isn't lost to another writer", await extraStored(), "the new chat is no longer in local storage");
+    check("a chat found by one window isn't lost to another writer", await extraStored(), `${extraFound ? "the new chat was stored, then lost" : "the new chat was never stored"}; second window: ${JSON.stringify(await tab2Cdp.evaluate(`({ hidden: document.hidden, links: document.querySelectorAll("nav a").length })`))}`);
     // Before that sync fires, rename A through the popup's own rename control.
     await popupCdp.evaluate(`(() => {
       document.getElementById("renameAccountBtn").click();
@@ -383,6 +472,7 @@ async function run() {
       return true;
     })()`);
     await waitFor("rename to be stored", () => swCdp.evaluate(`chrome.storage.local.get("accounts").then(d => d.accounts["${accA}"].displayName === "Work")`));
+    const renamedAt = Date.now();
 
     // ── Re-syncing B must keep what is already stored for B's chats ──
     const SEEDED_FIRST_SEEN = Date.UTC(2024, 0, 1);
@@ -533,6 +623,10 @@ async function run() {
     // By now the second window's pending sync has fired.
     const untilTabSync = tab2SyncedAt + TAB_SYNC_INTERVAL_MS + 3000 - Date.now();
     if (untilTabSync > 0) await sleep(untilTabSync);
+    // Prove it: that window sent a sync after the rename, and it then recorded success.
+    const tabSync = await swCdp.evaluate(`chrome.storage.local.get("syncStatus").then(({ syncStatus }) => ({
+      sentAt: (self.__tabSyncs.find((s) => s.tabId === ${tab2ChromeId} && s.at > ${renamedAt}) || {}).at || null, syncStatus }))`);
+    check("the tab's pending sync did fire after the rename", tabSync.sentAt && tabSync.syncStatus && tabSync.syncStatus.ok && tabSync.syncStatus.updatedAt >= tabSync.sentAt, `renamedAt=${renamedAt} ${JSON.stringify(tabSync)}`);
     const renamed = await swCdp.evaluate(`Promise.all([chrome.storage.local.get("accounts"), chrome.storage.sync.get("syncAccounts")])
       .then(([l, s]) => ({ local: l.accounts["${accA}"], synced: (s.syncAccounts || {})["${accA}"] }))`);
     check("rename survives a tab's pending sync (local)", renamed.local && renamed.local.displayName === "Work" && renamed.local.autoDetectedName === false, JSON.stringify(renamed.local));
@@ -626,16 +720,242 @@ async function run() {
     check("clearing data isn't undone by a sync already on its way", afterClear.quotaChats === 0, `${afterClear.quotaChats} cleared chats came back`);
     check("clearing data keeps account-deletion tombstones", afterClear.tombstone, "tombstone removed, so deleted accounts can come back from other profiles");
 
-    [browserCdp, swCdp, tabCdp, tab2Cdp, popupCdp].forEach((c) => c.close());
+    // ─── Regression scenarios, each from a fresh start ───────────────────────
+    [tabCdp, tab2Cdp].forEach((c) => c.close());
+    const tabCdps = [];
+
+    // `body` returns one [pass, detail] per name. If it throws, its checks fail and the run goes on.
+    const scenario = async (names, body) => {
+      const outcomes = await body().catch((err) => names.map(() => [false, `stopped early: ${err.message}`]));
+      names.forEach((name, i) => check(name, ...outcomes[i]));
+    };
+    const local = (key) => swCdp.evaluate(`chrome.storage.local.get(${JSON.stringify(key)}).then((d) => d[${JSON.stringify(key)}])`);
+
+    const openPopup = async () => {
+      await popupCdp.send("Page.navigate", { url: `chrome-extension://${extId}/popup/popup.html` });
+      await waitFor("popup to load", () => popupCdp.evaluate(`location.pathname === "/popup/popup.html" && document.readyState === "complete" && typeof state !== "undefined" && !!state.profileLocalId`));
+      // Headless has nobody to answer dialogs.
+      await popupCdp.evaluate(`window.confirm = () => true; window.alert = () => {}; true`);
+    };
+    // No tabs but the popup, empty storage and vault, and the browser logged in as A.
+    const freshStart = async () => {
+      contentDelayMs = CONTENT_DELAY_MS;
+      await popupCdp.send("Page.navigate", { url: "about:blank" }); // an open popup would write its state back
+      tabCdps.splice(0).forEach((c) => c.close());
+      const { targetInfos } = await browserCdp.send("Target.getTargets");
+      for (const t of targetInfos) if (t.type === "page" && t.targetId !== popupId) await browserCdp.send("Target.closeTarget", { targetId: t.targetId });
+      await sleep(1000); // let the worker finish what those pages last sent it
+      await swCdp.evaluate(`Promise.all([chrome.storage.local.clear(), chrome.storage.sync.clear(), self.CctVault.clearVault()]).then(() => true)`);
+      await logInAsA();
+    };
+    const openClaudeTab = async (pathname = "/") => {
+      const { targetId } = await browserCdp.send("Target.createTarget", { url: `https://claude.ai${pathname}`, newWindow: true });
+      const target = await waitFor("new claude.ai tab", async () => (await devtools("/json/list")).find((t) => t.id === targetId));
+      const cdp = await cdpConnect(target.webSocketDebuggerUrl);
+      tabCdps.push(cdp);
+      await cdp.send("Page.bringToFront");
+      await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true });
+      await waitFor("A's chats to be tracked", () => swCdp.evaluate(`chrome.storage.local.get(["accounts", "chats"]).then((d) => !!(d.accounts || {})["${accA}"] && ${JSON.stringify(CHATS.A.map(([id]) => `${accA}:${id}`))}.every((sid) => (d.chats || {})[sid]))`));
+      return cdp;
+    };
+    const vaultB = (sessionValue, expirationDate) => {
+      const base = { domain: ".claude.ai", path: "/", secure: true, hostOnly: false };
+      const entry = {
+        accountId: accB, orgId: ACCOUNTS.B.org, email: ACCOUNTS.B.email, savedAt: Date.now(), expired: false,
+        cookies: [
+          { ...base, name: "sessionKey", value: sessionValue, httpOnly: true, ...(expirationDate ? { expirationDate } : {}) },
+          { ...base, name: "lastActiveOrg", value: ACCOUNTS.B.org, httpOnly: false },
+        ],
+      };
+      // hasSavedSession creates the database if this is its first use.
+      return swCdp.evaluate(`self.CctVault.hasSavedSession("${accB}").then(() => new Promise((resolve, reject) => {
+        const open = indexedDB.open("cct-session-vault");
+        open.onerror = () => reject(open.error);
+        open.onsuccess = () => {
+          const tx = open.result.transaction("vault", "readwrite");
+          const store = tx.objectStore("vault");
+          const read = store.get("sessionVault");
+          read.onsuccess = () => store.put({ ...(read.result || {}), "${accB}": ${JSON.stringify(entry)} }, "sessionVault");
+          tx.oncomplete = () => { open.result.close(); resolve(true); };
+          tx.onerror = () => { open.result.close(); reject(tx.error); };
+        };
+      }))`);
+    };
+    // The message-search row belongs to the account chosen in the popup's filter.
+    const selectAccount = (accountId) => popupCdp.evaluate(`state.activeAccountId = "${accountId}"; render(); true`);
+    // Clicks a button of the popup's message-search row, once it is there.
+    const clickIndexButton = (label) => waitFor(`"${label}" button`, () => popupCdp.evaluate(`(() => {
+      const button = [...document.querySelectorAll("#indexStatusContainer button")].find((b) => b.textContent === "${label}");
+      if (button) button.click();
+      return !!button;
+    })()`));
+    const indexedKeys = () => swCdp.evaluate(`chrome.storage.local.get(null).then((all) => Object.entries(all)
+      .filter(([key]) => /^(searchIndex|embeddingIndex)/.test(key))
+      .flatMap(([key, rows]) => Object.keys(rows || {}).filter((sid) => sid.startsWith("${accA}:")).map((sid) => key.split("_")[0] + " " + sid)))`);
+
+    // ── Restoring a dead saved session ──
+    for (const [kind, sessionValue, expirationDate] of [
+      ["expired", ACCOUNTS.B.session, Math.floor(Date.now() / 1000) - 3600],
+      ["rejected by the server", "session-revoked", undefined],
+    ]) {
+      await scenario([`restoring a session that is ${kind} reports failure`, `restoring a session that is ${kind} leaves the browser logged in as A`], async () => {
+        await freshStart();
+        await openPopup();
+        await vaultB(sessionValue, expirationDate);
+        const response = await popupCdp.evaluate(`chrome.runtime.sendMessage({ type: "VAULT_RESTORE_SESSION", accountId: "${accB}" })`);
+        const session = await jarSession();
+        return [
+          [response && response.ok === false, JSON.stringify(response)],
+          [session === ACCOUNTS.A.session, `sessionKey=${session}`],
+        ];
+      });
+    }
+
+    // ── "Clear tracked data" while B is being synced ──
+    await scenario(["clearing data during a vault sync leaves none of B's chats (local)", "clearing data during a vault sync leaves none of B's chats (sync storage)"], async () => {
+      await freshStart();
+      await openPopup();
+      await vaultB(ACCOUNTS.B.session);
+      const startedAt = Date.now();
+      await popupCdp.evaluate(`window.__syncResult = chrome.runtime.sendMessage({ type: "VAULT_SYNC_ACCOUNT", targetAccountId: "${accB}" }); true`);
+      await waitFor("the vault sync to ask for B's chats", async () => log.some((r) => r.at >= startedAt && r.who === "B" && /\/chat_conversations$/.test(r.path)));
+      const both = await popupCdp.evaluate(`Promise.all([
+        chrome.runtime.sendMessage({ type: "CLEAR_TRACKED_DATA", localKeys: ["accounts", "chats", "currentAccountId", "syncStatus", "deletedAccountIds", "deletedChatIds", "indexingQueue"] }),
+        window.__syncResult,
+      ])`);
+      await sleep(1500);
+      const left = await swCdp.evaluate(`Promise.all([chrome.storage.local.get("chats"), chrome.storage.sync.get(null)]).then(([l, s]) => ({
+        local: Object.keys(l.chats || {}).filter((sid) => sid.startsWith("${accB}:")),
+        synced: Object.entries(s).filter(([key, rows]) => key.startsWith("syncChats_") && Array.isArray(rows)).flatMap(([, rows]) => rows.map((r) => r.c)).filter((id) => ${JSON.stringify([...bIds])}.includes(id)),
+      }))`);
+      const cleared = both[0] && both[0].ok;
+      return [
+        [cleared && left.local.length === 0, `${JSON.stringify(left.local)} clear/sync=${JSON.stringify(both)}`],
+        [cleared && left.synced.length === 0, `${JSON.stringify(left.synced)} clear/sync=${JSON.stringify(both)}`],
+      ];
+    });
+
+    // ── Turning message search off while a chat is being fetched ──
+    // Uses the popup's real buttons, with semantic search on so embeddings are written too.
+    await scenario(["turning message search off mid-scan removes the queue for good", "turning message search off mid-scan leaves no indexed text or embeddings"], async () => {
+      await freshStart();
+      await swCdp.evaluate(`chrome.storage.local.set({ semanticSettings: { enabled: true, apiKey: "${API_KEY}" } })`);
+      await openClaudeTab();
+      await openPopup();
+      contentDelayMs = SLOW_CONTENT_DELAY_MS;
+      const startedAt = Date.now();
+      await selectAccount(accA);
+      await clickIndexButton("Turn On");
+      const fetches = () => log.filter((r) => r.at >= startedAt && /\/chat_conversations\/[^/]+$/.test(r.path || "")).length;
+      await waitFor("the second chat's fetch", async () => fetches() === 2, 30000);
+      const before = await indexedKeys();
+      await clickIndexButton("Turn Off");
+      await sleep(SLOW_CONTENT_DELAY_MS + INDEX_DELAY_MS + 2000); // the fetch settles and the next step would start
+      const queue = await local("indexingQueue");
+      const after = await indexedKeys();
+      return [
+        [before.length > 0 && !queue, `indexed before=${before.length} queue=${JSON.stringify(queue && { status: queue.status, done: queue.doneChatIds.length })}`],
+        [before.length > 0 && after.length === 0, `indexed before=${before.length} after=${JSON.stringify(after)}`],
+      ];
+    });
+
+    // ── Opening B's chat from the popup while a tab shows A ──
+    await scenario(["opening B's chat never stores A's chats under B", "opening B's chat reloads the tab that showed A"], async () => {
+      await freshStart();
+      const oldTab = await openClaudeTab();
+      await vaultB(ACCOUNTS.B.session);
+      const [chatId, title] = CHATS.B[0];
+      await swCdp.evaluate(`chrome.storage.local.get(["accounts", "chats"]).then((d) => chrome.storage.local.set({
+        accounts: { ...d.accounts, "${accB}": { accountId: "${accB}", email: "${ACCOUNTS.B.email}", displayName: "bob", color: "#4A90D9", firstSeen: Date.now(), lastSeen: Date.now() } },
+        chats: { ...d.chats, "${accB}:${chatId}": { storageId: "${accB}:${chatId}", chatId: "${chatId}", accountId: "${accB}", title: "${title}",
+          url: "https://claude.ai/chat/${chatId}", firstSeen: Date.now(), lastSeen: Date.now() } } }))`);
+      await openPopup();
+      // A later API sync can delete misfiled chats again, so catch every write.
+      await swCdp.evaluate(`self.__misfiled = []; chrome.storage.onChanged.addListener((changes, area) => {
+        if (area !== "local" || !changes.chats) return;
+        for (const c of Object.values(changes.chats.newValue || {})) if (c.accountId === "${accB}" && ${JSON.stringify(aIds)}.includes(c.chatId)) self.__misfiled.push(c.title);
+      }); true`);
+      await oldTab.evaluate(`window.__beforeSwitch = true`);
+      await selectAccount("all");
+      const openedAt = Date.now();
+      await waitFor("B's chat row", () => popupCdp.evaluate(`(() => {
+        const row = [...document.querySelectorAll("#chatList .chat-item")].find((el) => el.textContent.includes(${JSON.stringify(title)}));
+        if (row) row.click();
+        return !!row;
+      })()`));
+      await waitFor("B's chat to open", async () => log.some((r) => r.at >= openedAt && r.who === "B" && r.path === `/chat/${chatId}`));
+      const reloaded = await waitFor("the old tab to reload", () => oldTab.evaluate(`!window.__beforeSwitch && document.readyState === "complete"`), 8000).catch(() => false);
+      await sleep(5000); // scrapes run 1.2 s after a change, and again for a while after a load
+      const misfiled = await swCdp.evaluate(`[...new Set(self.__misfiled)]`);
+      return [
+        [misfiled.length === 0, JSON.stringify(misfiled)],
+        [reloaded, "the page is still the one loaded as A"],
+      ];
+    });
+
+    // ── Someone else's email address in the page ──
+    await scenario(["email addresses in messages and chat titles don't become the account's email"], async () => {
+      await freshStart();
+      await swCdp.evaluate(`self.__emails = []; chrome.storage.onChanged.addListener((changes, area) => {
+        const account = area === "local" && changes.accounts && (changes.accounts.newValue || {})["${accA}"];
+        if (account) self.__emails.push(account.email);
+      }); true`);
+      const emailTab = await openClaudeTab(EMAIL_PAGE);
+      await sleep(4000);
+      // And one that arrives while the tab is open.
+      await emailTab.evaluate(`document.querySelector("main").insertAdjacentHTML("beforeend", '<div data-testid="user-message">cc ${MESSAGE_EMAIL}</div>'); true`);
+      await sleep(4000);
+      const seen = await swCdp.evaluate(`[...new Set(self.__emails)]`);
+      const email = ((await local("accounts"))[accA] || {}).email;
+      return [[email === ACCOUNTS.A.email && seen.every((e) => !e || e === ACCOUNTS.A.email), `email=${email} seen=${JSON.stringify(seen)}`]];
+    });
+
+    // ── A conversation the sidebar doesn't show ──
+    const extraSid = `${accA}:${A_EXTRA[0]}`;
+    await scenario(["a scan tracks a conversation the sidebar doesn't show", "that conversation is still indexed after the popup is opened again"], async () => {
+      await freshStart();
+      await openClaudeTab();
+      await openPopup();
+      await selectAccount(accA);
+      await clickIndexButton("Turn On"); // starts the same scan as "Scan Chats"
+      await waitFor("the scan to finish", async () => ((await local("indexingQueue")) || {}).status === "complete", 40000);
+      const scanned = await indexedKeys();
+      const tracked = ((await local("chats")) || {})[extraSid];
+      await openPopup();
+      await sleep(2000); // opening the popup prunes index entries of untracked chats
+      const kept = await indexedKeys();
+      return [
+        [tracked && tracked.accountId === accA && tracked.title === A_EXTRA[1], `chat=${JSON.stringify(tracked)}`],
+        [kept.includes(`searchIndex ${extraSid}`), `after the scan=${JSON.stringify(scanned)} after reopening=${JSON.stringify(kept)}`],
+      ];
+    });
+
+    // ── Semantic mode without an API key (on the index the last scenario built) ──
+    await scenario(["semantic mode without an API key shows keyword results"], async () => {
+      const [, title] = CHATS.A[0];
+      await popupCdp.evaluate(`(() => {
+        document.querySelector('input[name="searchMode"][value="semantic"]').click();
+        const input = document.getElementById("searchInput");
+        input.value = "About ${title}"; // in the chat's messages, not in its title
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        return true;
+      })()`);
+      const view = () => popupCdp.evaluate(`({ mode: state.searchMode, key: (state.semanticSettings || {}).apiKey || null, rows: [...document.querySelectorAll("#chatList .chat-item")].map((el) => el.textContent), list: document.getElementById("chatList").textContent, summary: document.getElementById("searchSummary").textContent })`);
+      await sleep(3000); // debounce, plus time for a search that will finish
+      const shown = await view();
+      return [[shown.mode === "semantic" && !shown.key && shown.rows.some((row) => row.includes(title)) && !/Searching semantically/.test(shown.list + shown.summary), JSON.stringify(shown)]];
+    });
+
+    check("the test profile stayed signed out of any browser account", !profileIsPersonal(tmp), "Edge signed it in; see the sign-in flags in run()");
+
+    [browserCdp, swCdp, popupCdp, ...tabCdps].forEach((c) => c.close());
   } catch (err) {
     if (dumpState) err.message += `\nextension storage: ${await dumpState().catch((e) => e.message)}`;
     err.message += `\nfake claude.ai saw:\n${log.map((r) => `  ${r.from} ${r.path} as ${r.who}`).join("\n") || "  (no requests)"}`;
     throw err;
   } finally {
-    browser.kill();
     server.close();
-    await sleep(500);
-    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    await cleanUp();
   }
 
   console.log(`Extension under test: ${EXT_DIR}\n`);
@@ -648,7 +968,7 @@ async function run() {
 // Last resort, so CI never hangs on a run that stops making progress.
 setTimeout(() => {
   console.error(`E2E ERROR: run did not finish within ${RUN_TIMEOUT_MS / 60000} minutes`);
-  process.exit(1);
+  cleanUp().finally(() => process.exit(1));
 }, RUN_TIMEOUT_MS).unref();
 
 run().then(
