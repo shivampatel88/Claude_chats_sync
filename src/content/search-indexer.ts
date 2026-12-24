@@ -17,6 +17,8 @@ interface RecentChat {
 }
 
 interface QueueState {
+  // Identifies one run. Missing in queues stored by versions up to 6.4.0.
+  runId?: string;
   accountId: string;
   orgId: string;
   pendingChatIds: string[];
@@ -37,7 +39,8 @@ interface QueueState {
 }
 
 interface CctInternal {
-  fetchRecentChats?: () => Promise<RecentChat[] | null>;
+  fetchRecentChats?: () => Promise<{ orgId: string; chats: RecentChat[] } | null>;
+  trackMissingChats?: (apiChats: RecentChat[], accountId: string) => Promise<void>;
   fetchOrganizationId?: () => Promise<string | null>;
   queue?: IndexingQueue;
   indexAccount?: (accountId: string, orgId: string, apiKey?: string | null) => Promise<void>;
@@ -51,6 +54,7 @@ declare global {
     getAllIndexedEntries?: () => Promise<Record<string, ChatContentRecord>>;
     getAllChatContentForAccount?: (accountId: string) => Promise<ChatContentRecord[]>;
     deleteChatContentForAccount?: (accountId: string) => Promise<number>;
+    deleteEmbeddingsForAccount?: (accountId: string) => Promise<void>;
     // Phase B
     putEmbedding?: (storageId: string, vector: number[]) => Promise<void>;
     generateEmbedding?: (text: string, apiKey: string) => Promise<number[]>;
@@ -195,11 +199,62 @@ export class IndexingQueue {
     } catch (_) {}
   }
 
+  // The popup cancels a run by removing the stored queue; a newer run replaces it.
+  private async isCancelled(state: QueueState): Promise<boolean> {
+    const stored = await this.loadState();
+    return !stored || stored.runId !== state.runId;
+  }
+
+  // Saves a step's state unless its run was cancelled meanwhile; returns whether it did.
+  private async saveIfCurrent(state: QueueState): Promise<boolean> {
+    if (await this.isCancelled(state)) return false;
+    await this.saveState(state);
+    return true;
+  }
+
+  // Called after each index write, for a cancellation that landed during it. The popup
+  // removes the queue and then the account's index, but a write rewrites the whole index
+  // as it read it, so it can bring back every record: delete them all again. If another
+  // run is stored instead, nobody turned this account off and the record can stay.
+  private async undoWriteIfCancelled(state: QueueState): Promise<boolean> {
+    // Not loadState(): it reports a failed read as a missing queue.
+    const stored = (await chrome.storage.local.get([this.key]))[this.key] as QueueState | undefined;
+    if (stored) return stored.runId !== state.runId;
+    await window.deleteChatContentForAccount?.(state.accountId);
+    await window.deleteEmbeddingsForAccount?.(state.accountId);
+    return true;
+  }
+
+  // Removes a cancelled run's state that a step saved just as the popup removed it.
+  async discardRun(runId: string): Promise<void> {
+    await navigator.locks.request('cct-indexing-queue', async () => {
+      const state = await this.loadState();
+      if (state && state.runId === runId) await chrome.storage.local.remove([this.key]);
+    });
+  }
+
+  // Under the same lock as processNext(), so a step in flight can't overwrite the new run.
+  // The lock isn't reentrant: never call start() or resume() from inside a step.
   async start(
     accountId: string,
     orgId: string,
     chatIds: string[],
     updatedAtMap: Record<string, number> = {},
+    apiKey?: string | null,
+  ): Promise<void> {
+    await navigator.locks.request('cct-indexing-queue', () =>
+      this.startRun(accountId, orgId, chatIds, updatedAtMap, apiKey),
+    );
+    if (chatIds.length > 0) {
+      this.resume();
+    }
+  }
+
+  private async startRun(
+    accountId: string,
+    orgId: string,
+    chatIds: string[],
+    updatedAtMap: Record<string, number>,
     apiKey?: string | null,
   ): Promise<void> {
     cctLog(`Starting queue for account ${accountId} with ${chatIds.length} chats`);
@@ -225,6 +280,7 @@ export class IndexingQueue {
     }
 
     const state: QueueState = {
+      runId: crypto.randomUUID(),
       accountId,
       orgId,
       pendingChatIds: [...chatIds],
@@ -237,16 +293,12 @@ export class IndexingQueue {
       embeddingError: null,
     };
     await this.saveState(state);
-
-    if (chatIds.length > 0) {
-      this.resume();
-    }
   }
 
   resume(): void {
     if (this.isProcessing) return;
     // Async check then schedule — fire-and-forget intentionally
-    this._resumeAsync().catch((err) => cctWarn('resume error:', err));
+    navigator.locks.request('cct-indexing-queue', () => this._resumeAsync()).catch((err) => cctWarn('resume error:', err));
   }
 
   private async _resumeAsync(): Promise<void> {
@@ -287,8 +339,7 @@ export class IndexingQueue {
 
     state.status = 'running';
     delete state.rateLimitCooldownMs;
-    await this.saveState(state);
-    this._scheduleNext(0);
+    if (await this.saveIfCurrent(state)) this._scheduleNext(0);
   }
 
   private _scheduleNext(delay: number): void {
@@ -320,7 +371,7 @@ export class IndexingQueue {
           cctLog(`Rate limit cooldown of ${cooldown}ms elapsed. Resuming queue...`);
           state.status = 'running';
           delete state.rateLimitCooldownMs;
-          await this.saveState(state);
+          if (!(await this.saveIfCurrent(state))) return;
         } else {
           // Still in cooldown; reschedule for remaining time
           const remaining = cooldown - elapsed;
@@ -337,7 +388,7 @@ export class IndexingQueue {
         cctWarn(`Active account switched (${state.accountId} -> ${currentStorage.currentAccountId}); aborting indexing queue.`);
         state.status = 'idle';
         state.pendingChatIds = [];
-        await this.saveState(state);
+        await this.saveIfCurrent(state);
         return;
       }
 
@@ -364,7 +415,7 @@ export class IndexingQueue {
       if (state.pendingChatIds.length === 0) {
         cctLog(`Queue complete!`);
         state.status = 'complete';
-        await this.saveState(state);
+        if (!(await this.saveIfCurrent(state))) return;
 
         // Phase B: record completion timestamp so the popup can display
         // "last embedded N days ago" in the settings panel.
@@ -394,6 +445,7 @@ export class IndexingQueue {
 
       try {
         const content = await fetchChatContent(state.orgId, chatId);
+        if (await this.isCancelled(state)) return;
         if (content) {
           // Look up serverUpdatedAt from the map built once in indexAccount().
           // This avoids calling fetchRecentChats() on every chat fetch cycle.
@@ -411,6 +463,7 @@ export class IndexingQueue {
               indexedAt: Date.now(),
               serverUpdatedAt,
             });
+            if (await this.undoWriteIfCancelled(state)) return;
           } else {
             cctWarn('putChatContent not available on window');
           }
@@ -430,8 +483,10 @@ export class IndexingQueue {
               if (embedText.length > 0) {
                 cctLog(`Generating embedding for ${chatId}...`);
                 const vector = await generateEmbedding(embedText, this.semanticApiKey);
+                if (await this.isCancelled(state)) return;
                 if (vector && vector.length > 0) {
                   await putEmbedding(storageId, vector);
+                  if (await this.undoWriteIfCancelled(state)) return;
                   cctLog(`Embedding stored for ${chatId}`);
                   this.embeddingError = null;
                 }
@@ -456,8 +511,7 @@ export class IndexingQueue {
                   state.status = 'paused-ratelimited';
                   state.pausedAt = Date.now();
                   state.rateLimitCooldownMs = 15000;
-                  await this.saveState(state);
-                  this._scheduleNext(15000);
+                  if (await this.saveIfCurrent(state)) this._scheduleNext(15000);
                   return;
                 } else {
                   cctWarn(`Gemini rate limit persisted after ${attempts} attempts — disabling embeddings for this run`);
@@ -487,7 +541,7 @@ export class IndexingQueue {
               cctWarn(`Session orgId changed or logged out on 403; aborting queue.`);
               state.status = 'idle';
               state.pendingChatIds = [];
-              await this.saveState(state);
+              await this.saveIfCurrent(state);
               return;
             }
           }
@@ -501,8 +555,7 @@ export class IndexingQueue {
             state.status = 'paused-ratelimited';
             state.pausedAt = Date.now();
             state.rateLimitCooldownMs = this.rateLimitPauseMs;
-            await this.saveState(state);
-            this._scheduleNext(this.rateLimitPauseMs);
+            if (await this.saveIfCurrent(state)) this._scheduleNext(this.rateLimitPauseMs);
             return;
           }
         } else {
@@ -512,7 +565,7 @@ export class IndexingQueue {
       }
 
       state.lastProcessedAt = Date.now();
-      await this.saveState(state);
+      if (!(await this.saveIfCurrent(state))) return;
 
       // Schedule next item with inter-fetch delay
       this._scheduleNext(this.delayMs);
@@ -575,11 +628,22 @@ export async function indexAccount(accountId: string, orgId: string, apiKey?: st
     return;
   }
 
-  const recentChats = await internalBridge.fetchRecentChats();
-  if (!recentChats) {
+  const recent = await internalBridge.fetchRecentChats();
+  if (!recent) {
     cctWarn(`Could not fetch recent chats`);
     return;
   }
+  // The login may have changed since orgId was resolved; another org's chats must not be
+  // indexed under this account.
+  if (accountIdForOrg(recent.orgId) !== targetAccountId) {
+    cctWarn(`Chat list came from another account; indexing of ${targetAccountId} skipped`);
+    return;
+  }
+  const recentChats = recent.chats;
+
+  // The popup prunes index entries of chats that aren't tracked, and scraping only tracks
+  // the ones in the sidebar.
+  await internalBridge.trackMissingChats?.(recentChats, targetAccountId);
 
   let indexedRecords: ChatContentRecord[] = [];
   if (window.getAllChatContentForAccount) {
@@ -651,6 +715,21 @@ export const queue = new IndexingQueue();
 window.__cctInternal = window.__cctInternal ?? {};
 window.__cctInternal.queue = queue;
 window.__cctInternal.indexAccount = indexAccount;
+
+// The popup can remove the queue between a step's last check and its save, which would put
+// the cancelled run back. Change events arrive in order, so remember removed runs and
+// discard one that reappears.
+const removedRunIds = new Set<string>();
+chrome.storage.onChanged.addListener((changes, areaName) => {
+  const change = areaName === 'local' && changes.indexingQueue;
+  if (!change) return;
+  const oldRunId = (change.oldValue as QueueState | undefined)?.runId;
+  const newRunId = (change.newValue as QueueState | undefined)?.runId;
+  if (!change.newValue && oldRunId) removedRunIds.add(oldRunId);
+  if (newRunId && removedRunIds.has(newRunId)) {
+    queue.discardRun(newRunId).catch((err) => cctWarn('discardRun error:', err));
+  }
+});
 
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) {

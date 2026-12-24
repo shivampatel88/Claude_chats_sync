@@ -10,18 +10,11 @@
     profileLocalId: "profileLocalId",
   };
 
+  // Only elements dedicated to the account's email: anything broader (the sidebar, "user"
+  // test ids) also matches chat titles and messages, which can contain other emails.
   const ACCOUNT_SELECTORS = [
     '[data-testid="user-menu-email"]',
     '[data-testid="account-email"]',
-    '[data-testid*="account"]',
-    '[data-testid*="user"]',
-    '[aria-label*="@"]',
-    'button[aria-label*="account" i]',
-    'button[aria-label*="profile" i]',
-    "nav",
-    "aside",
-    '[role="navigation"]',
-    "header",
   ];
 
   const CHAT_LINK_SELECTOR = 'a[href*="/chat/"]';
@@ -59,6 +52,7 @@
   let lastSyncAt = 0;
   // cookieDetectedEmail: best-effort email for display metadata only (does NOT affect accountId).
   let cookieDetectedEmail = null;
+  let emailFromApi = false; // cookieDetectedEmail came from /api/account; the DOM can't override it
 
   // Gate: true only after initProfileLocalId() confirms a fresh orgId.
   // Reset to false on logout so the next login re-arms it.
@@ -117,6 +111,7 @@
     cachedOrgId = null;
     cachedOrgIdAt = 0;
     cookieDetectedEmail = null;
+    emailFromApi = false;
     lastSnapshot = "";
     lastApiSyncAt = 0;
     lastFetchOrgIdAttemptAt = 0;
@@ -544,6 +539,7 @@
   }
 
   function detectAccountEmail() {
+    if (emailFromApi) return null;
     for (const selector of ACCOUNT_SELECTORS) {
       const elements = document.querySelectorAll(selector);
       for (const element of elements) {
@@ -805,7 +801,6 @@
     try {
       const data = await storageGet([
         STORAGE_KEYS.profileLocalId,
-        STORAGE_KEYS.accounts,
         MIGRATION_DOUBLED_TITLES_V1,
         MIGRATION_DOUBLED_TITLES_V2,
         MIGRATION_LEGACY_SEARCH_V1,
@@ -816,22 +811,17 @@
       // All scrapes are gated behind cachedOrgId being non-null.
       cctLog("🔑 Fetching orgId…");
       try {
-        await fetchOrganizationId(); // sets cachedOrgId as a side effect
+        // Bypass the cache: the email fetched below must belong to the same login.
+        await fetchOrganizationId(true); // sets cachedOrgId as a side effect
         if (cachedOrgId) {
           const accountId = accountIdForOrg(cachedOrgId);
           cctLog("✅ orgId confirmed:", cachedOrgId, "— accountId:", accountId);
 
-          // Seed display email specifically for this account from storage
-          const localAccounts = data[STORAGE_KEYS.accounts] || {};
-          const existingAccount = localAccounts[accountId];
-          if (existingAccount && existingAccount.email) {
-            cookieDetectedEmail = existingAccount.email;
-            cctLog(
-              "📧 Email seeded from storage for display:",
-              cookieDetectedEmail,
-            );
-          }
+          await resolveAccountEmail(accountId);
         } else {
+          // init also runs after an account switch: drop the previous account's email.
+          cookieDetectedEmail = null;
+          emailFromApi = false;
           cctLog(
             "⚠️ Not logged in or API error — scrapes blocked until orgId resolves.",
           );
@@ -846,14 +836,6 @@
         if (domEmail) {
           cookieDetectedEmail = domEmail;
           cctLog("📧 Email from DOM:", domEmail);
-        }
-      }
-
-      if (!cookieDetectedEmail && cachedOrgId) {
-        const apiEmail = await fetchAccountEmailFromApi();
-        if (apiEmail) {
-          cookieDetectedEmail = apiEmail;
-          cctLog("📧 Email resolved from API:", apiEmail);
         }
       }
 
@@ -1074,8 +1056,23 @@
     return null;
   }
 
-  // Step 2: fetch conversation list for the org, returning an array of
-  // { chatId, title, updatedAt } objects.  Returns null on any error.
+  // Sets the email for the account just resolved, replacing any previous account's.
+  // /api/account is the authority, so a wrong email stored earlier gets corrected; the
+  // stored one only stands in when that call fails.
+  async function resolveAccountEmail(accountId) {
+    const apiEmail = await fetchAccountEmailFromApi();
+    const local = await storageGet([STORAGE_KEYS.accounts]);
+    const stored = (local[STORAGE_KEYS.accounts] || {})[accountId];
+    const email = apiEmail || (stored && stored.email) || null;
+    if (email !== cookieDetectedEmail) lastSnapshot = ""; // so the next scrape stores it
+    cookieDetectedEmail = email;
+    emailFromApi = Boolean(apiEmail);
+    cctLog(`📧 Email resolved from ${apiEmail ? "API" : "storage"}:`, email);
+  }
+
+  // Step 2: fetch conversation list for the org, returning { orgId, chats } where chats
+  // is an array of { chatId, apiTitle, updatedAt } objects.  Returns null on any error.
+  // The org is resolved here, so callers must check it is the one they expect.
   async function fetchRecentChats() {
     const orgId = await fetchOrganizationId();
     if (!orgId) return null;
@@ -1099,7 +1096,7 @@
         }))
         .filter((c) => c.chatId);
       cctLog(`📡 API returned ${result.length} conversation(s)`);
-      return result;
+      return { orgId, chats: result };
     } catch (err) {
       cctWarn("📡 fetchRecentChats error:", err.message || err);
       return null;
@@ -1232,13 +1229,47 @@
     }
   }
 
+  // Tracks the account's chats that the sidebar hasn't shown yet, in the same shape as
+  // VAULT_SYNC_ACCOUNT. Called by the indexer before a scan.
+  async function trackMissingChats(apiChats, accountId) {
+    const local = await storageGet([STORAGE_KEYS.chats]);
+    const chats = local[STORAGE_KEYS.chats] || {};
+    const now = Date.now();
+    const missing = {};
+    for (const { chatId, apiTitle, updatedAt } of apiChats) {
+      const storageId = `${accountId}:${chatId}`;
+      if (chats[storageId]) continue;
+      missing[storageId] = {
+        storageId,
+        chatId,
+        accountId,
+        title: apiTitle || "Untitled Chat",
+        url: `https://claude.ai/chat/${chatId}`,
+        firstSeen: updatedAt || now,
+        // Not now: sync storage keeps the most recently seen chats, and a pile of old
+        // ones must not push out the recent ones.
+        lastSeen: updatedAt || now,
+        serverUpdatedAt: updatedAt || null,
+      };
+    }
+    const missingIds = Object.keys(missing);
+    if (missingIds.length === 0) return;
+    await commitLocal({
+      chats: diffRecords(chats, { ...chats, ...missing }),
+      // The server still lists these, so a deletion waiting to sync is out of date, and
+      // would remove them again.
+      deletedChatIds: { remove: missingIds },
+    });
+    cctLog(`💾 Now tracking ${missingIds.length} chat(s) not seen in the sidebar`);
+    scheduleSync();
+  }
+
   // Throttled entry point: called from saveScrape() on every scrape that produces a change.
   // The 60-second guard means we never hammer Claude's API.
   //
-  // Phase 2 simplification: the orgId mismatch guard is gone. accountId is now always
-  // derived from the live cachedOrgId fetched at init time, so there is no stale cached
-  // email to invalidate. If the user switches accounts, the next page load fetches a new
-  // orgId → new accountId → new storage key. No reset loop possible.
+  // accountId was derived from the org at scrape time, but fetchRecentChats resolves the org
+  // again. If the login changed in between, the list belongs to another account; applying it
+  // would delete this account's chats, so it is discarded.
   function scheduleApiSync(accountId) {
     if (stopped) return;
     const elapsed = Date.now() - lastApiSyncAt;
@@ -1252,10 +1283,12 @@
     cctLog("📡 API sync starting…");
 
     fetchRecentChats()
-      .then((apiChats) => {
-        if (!stopped && apiChats) {
-          applyServerTimestamps(apiChats, accountId);
-        } else if (apiChats === null) {
+      .then((recent) => {
+        if (recent && accountIdForOrg(recent.orgId) !== accountId) {
+          cctWarn("📡 API sync discarded — the chat list is another account's, not", accountId);
+        } else if (!stopped && recent) {
+          applyServerTimestamps(recent.chats, accountId);
+        } else if (recent === null) {
           cctLog(
             "📡 API sync returned no data — will retry on next scrape cycle",
           );
@@ -1662,29 +1695,7 @@
         // Just resolved orgId! Reset lastSnapshot to force a fresh scrape write.
         lastSnapshot = "";
 
-        // Try to restore display email from existing account details in storage
-        const local = await storageGet([STORAGE_KEYS.accounts]);
-        const localAccounts = local[STORAGE_KEYS.accounts] || {};
-        const accountId = accountIdForOrg(cachedOrgId);
-        const existingAccount = localAccounts[accountId];
-        if (existingAccount && existingAccount.email) {
-          cookieDetectedEmail = existingAccount.email;
-          cctLog(
-            "📧 Email restored from storage for newly resolved account:",
-            cookieDetectedEmail,
-          );
-        }
-
-        if (!cookieDetectedEmail && cachedOrgId) {
-          const apiEmail = await fetchAccountEmailFromApi();
-          if (apiEmail) {
-            cookieDetectedEmail = apiEmail;
-            cctLog(
-              "📧 Email resolved from API for newly resolved account:",
-              apiEmail,
-            );
-          }
-        }
+        await resolveAccountEmail(accountIdForOrg(cachedOrgId));
       }
     }
 
@@ -1982,4 +1993,5 @@
   window.__cctInternal = window.__cctInternal || {};
   window.__cctInternal.fetchRecentChats = fetchRecentChats;
   window.__cctInternal.fetchOrganizationId = fetchOrganizationId;
+  window.__cctInternal.trackMissingChats = trackMissingChats;
 })();

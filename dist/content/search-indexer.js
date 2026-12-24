@@ -96,7 +96,47 @@
       } catch (_) {
       }
     }
+    // The popup cancels a run by removing the stored queue; a newer run replaces it.
+    async isCancelled(state) {
+      const stored = await this.loadState();
+      return !stored || stored.runId !== state.runId;
+    }
+    // Saves a step's state unless its run was cancelled meanwhile; returns whether it did.
+    async saveIfCurrent(state) {
+      if (await this.isCancelled(state)) return false;
+      await this.saveState(state);
+      return true;
+    }
+    // Called after each index write, for a cancellation that landed during it. The popup
+    // removes the queue and then the account's index, but a write rewrites the whole index
+    // as it read it, so it can bring back every record: delete them all again. If another
+    // run is stored instead, nobody turned this account off and the record can stay.
+    async undoWriteIfCancelled(state) {
+      const stored = (await chrome.storage.local.get([this.key]))[this.key];
+      if (stored) return stored.runId !== state.runId;
+      await window.deleteChatContentForAccount?.(state.accountId);
+      await window.deleteEmbeddingsForAccount?.(state.accountId);
+      return true;
+    }
+    // Removes a cancelled run's state that a step saved just as the popup removed it.
+    async discardRun(runId) {
+      await navigator.locks.request("cct-indexing-queue", async () => {
+        const state = await this.loadState();
+        if (state && state.runId === runId) await chrome.storage.local.remove([this.key]);
+      });
+    }
+    // Under the same lock as processNext(), so a step in flight can't overwrite the new run.
+    // The lock isn't reentrant: never call start() or resume() from inside a step.
     async start(accountId, orgId, chatIds, updatedAtMap = {}, apiKey) {
+      await navigator.locks.request(
+        "cct-indexing-queue",
+        () => this.startRun(accountId, orgId, chatIds, updatedAtMap, apiKey)
+      );
+      if (chatIds.length > 0) {
+        this.resume();
+      }
+    }
+    async startRun(accountId, orgId, chatIds, updatedAtMap, apiKey) {
       cctLog(`Starting queue for account ${accountId} with ${chatIds.length} chats`);
       this.semanticEnabled = false;
       this.semanticApiKey = null;
@@ -115,6 +155,7 @@
         }
       }
       const state = {
+        runId: crypto.randomUUID(),
         accountId,
         orgId,
         pendingChatIds: [...chatIds],
@@ -127,13 +168,10 @@
         embeddingError: null
       };
       await this.saveState(state);
-      if (chatIds.length > 0) {
-        this.resume();
-      }
     }
     resume() {
       if (this.isProcessing) return;
-      this._resumeAsync().catch((err) => cctWarn("resume error:", err));
+      navigator.locks.request("cct-indexing-queue", () => this._resumeAsync()).catch((err) => cctWarn("resume error:", err));
     }
     async _resumeAsync() {
       const state = await this.loadState();
@@ -165,8 +203,7 @@
       }
       state.status = "running";
       delete state.rateLimitCooldownMs;
-      await this.saveState(state);
-      this._scheduleNext(0);
+      if (await this.saveIfCurrent(state)) this._scheduleNext(0);
     }
     _scheduleNext(delay) {
       if (this.processNextTimeout !== null) {
@@ -193,7 +230,7 @@
             cctLog(`Rate limit cooldown of ${cooldown}ms elapsed. Resuming queue...`);
             state.status = "running";
             delete state.rateLimitCooldownMs;
-            await this.saveState(state);
+            if (!await this.saveIfCurrent(state)) return;
           } else {
             const remaining = cooldown - elapsed;
             this._scheduleNext(remaining);
@@ -206,7 +243,7 @@
           cctWarn(`Active account switched (${state.accountId} -> ${currentStorage.currentAccountId}); aborting indexing queue.`);
           state.status = "idle";
           state.pendingChatIds = [];
-          await this.saveState(state);
+          await this.saveIfCurrent(state);
           return;
         }
         if (document.hidden) {
@@ -227,7 +264,7 @@
         if (state.pendingChatIds.length === 0) {
           cctLog(`Queue complete!`);
           state.status = "complete";
-          await this.saveState(state);
+          if (!await this.saveIfCurrent(state)) return;
           if (this.semanticEnabled && window.getSemanticSettings && window.saveSemanticSettings) {
             try {
               const settings = await window.getSemanticSettings();
@@ -248,6 +285,7 @@
         const storageId = `${state.accountId}:${chatId}`;
         try {
           const content = await fetchChatContent(state.orgId, chatId);
+          if (await this.isCancelled(state)) return;
           if (content) {
             const serverUpdatedAt = state.updatedAtMap[chatId] ?? 0;
             const { putChatContent, generateEmbedding, putEmbedding } = window;
@@ -261,6 +299,7 @@
                 indexedAt: Date.now(),
                 serverUpdatedAt
               });
+              if (await this.undoWriteIfCancelled(state)) return;
             } else {
               cctWarn("putChatContent not available on window");
             }
@@ -271,8 +310,10 @@
                 if (embedText.length > 0) {
                   cctLog(`Generating embedding for ${chatId}...`);
                   const vector = await generateEmbedding(embedText, this.semanticApiKey);
+                  if (await this.isCancelled(state)) return;
                   if (vector && vector.length > 0) {
                     await putEmbedding(storageId, vector);
+                    if (await this.undoWriteIfCancelled(state)) return;
                     cctLog(`Embedding stored for ${chatId}`);
                     this.embeddingError = null;
                   }
@@ -295,8 +336,7 @@
                     state.status = "paused-ratelimited";
                     state.pausedAt = Date.now();
                     state.rateLimitCooldownMs = 15e3;
-                    await this.saveState(state);
-                    this._scheduleNext(15e3);
+                    if (await this.saveIfCurrent(state)) this._scheduleNext(15e3);
                     return;
                   } else {
                     cctWarn(`Gemini rate limit persisted after ${attempts} attempts \u2014 disabling embeddings for this run`);
@@ -322,7 +362,7 @@
                 cctWarn(`Session orgId changed or logged out on 403; aborting queue.`);
                 state.status = "idle";
                 state.pendingChatIds = [];
-                await this.saveState(state);
+                await this.saveIfCurrent(state);
                 return;
               }
             }
@@ -335,8 +375,7 @@
               state.status = "paused-ratelimited";
               state.pausedAt = Date.now();
               state.rateLimitCooldownMs = this.rateLimitPauseMs;
-              await this.saveState(state);
-              this._scheduleNext(this.rateLimitPauseMs);
+              if (await this.saveIfCurrent(state)) this._scheduleNext(this.rateLimitPauseMs);
               return;
             }
           } else {
@@ -345,7 +384,7 @@
           }
         }
         state.lastProcessedAt = Date.now();
-        await this.saveState(state);
+        if (!await this.saveIfCurrent(state)) return;
         this._scheduleNext(this.delayMs);
       } finally {
         this.isProcessing = false;
@@ -394,11 +433,17 @@
       cctWarn(`fetchRecentChats not available on bridge`);
       return;
     }
-    const recentChats = await internalBridge.fetchRecentChats();
-    if (!recentChats) {
+    const recent = await internalBridge.fetchRecentChats();
+    if (!recent) {
       cctWarn(`Could not fetch recent chats`);
       return;
     }
+    if (accountIdForOrg(recent.orgId) !== targetAccountId) {
+      cctWarn(`Chat list came from another account; indexing of ${targetAccountId} skipped`);
+      return;
+    }
+    const recentChats = recent.chats;
+    await internalBridge.trackMissingChats?.(recentChats, targetAccountId);
     let indexedRecords = [];
     if (window.getAllChatContentForAccount) {
       indexedRecords = await window.getAllChatContentForAccount(targetAccountId);
@@ -449,6 +494,17 @@
   window.__cctInternal = window.__cctInternal ?? {};
   window.__cctInternal.queue = queue;
   window.__cctInternal.indexAccount = indexAccount;
+  const removedRunIds = /* @__PURE__ */ new Set();
+  chrome.storage.onChanged.addListener((changes, areaName) => {
+    const change = areaName === "local" && changes.indexingQueue;
+    if (!change) return;
+    const oldRunId = change.oldValue?.runId;
+    const newRunId = change.newValue?.runId;
+    if (!change.newValue && oldRunId) removedRunIds.add(oldRunId);
+    if (newRunId && removedRunIds.has(newRunId)) {
+      queue.discardRun(newRunId).catch((err) => cctWarn("discardRun error:", err));
+    }
+  });
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) {
       queue.loadState().then((state) => {
