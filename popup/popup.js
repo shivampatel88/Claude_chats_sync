@@ -37,6 +37,7 @@ let state = {
   semanticSettings: null, // { enabled, apiKey } or null
   searchMode: "hybrid", // Default search mode: 'text' | 'semantic' | 'hybrid'
   vaultMeta: {}, // Account session vault metadata
+  settingsAccountId: "", // account picked in Settings > Accounts; "" follows the filter
 };
 
 // BUG-01 fix: re-entrancy guard — set to true while we are writing to chrome.storage.sync
@@ -100,6 +101,7 @@ function formatChatDate(timestamp) {
   const yesterdayMidnight = todayMidnight - 24 * hour;
 
   if (diff < minute) return "just now";
+  if (diff < 2 * minute) return "1 minute ago";
   if (diff < hour) return `${Math.floor(diff / minute)} minutes ago`;
   if (diff < 2 * hour) return "1 hour ago";
   if (diff < 24 * hour) return `${Math.floor(diff / hour)} hours ago`;
@@ -109,7 +111,8 @@ function formatChatDate(timestamp) {
   }
 
   const day = 24 * hour;
-  if (diff < 7 * day) return `${Math.floor(diff / day)} days ago`;
+  // Anything before yesterday is at least 2 calendar days old, even if under 48 hours.
+  if (diff < 7 * day) return `${Math.max(2, Math.floor(diff / day))} days ago`;
 
   const d = new Date(timestamp);
   const months = [
@@ -149,9 +152,8 @@ function shortAccountName(account) {
   return account.displayName || "Unknown account";
 }
 
-function currentAccountDisplay(account) {
-  if (!account) return "Open Claude to detect automatically";
-  return shortAccountName(account);
+function plural(count, word) {
+  return `${count} ${word}${count === 1 ? "" : "s"}`;
 }
 
 function normalizeSearch(value) {
@@ -351,27 +353,30 @@ function visibleChats() {
 function renderStatus() {
   const accountCount = Object.keys(state.accounts || {}).length;
   const chatCount = Object.keys(state.chats || {}).length;
-  const accountWord = accountCount === 1 ? "account" : "accounts";
 
   const statsEl = document.getElementById("statsText");
   if (statsEl) {
-    statsEl.textContent = `${chatCount} chats · ${accountCount} ${accountWord}`;
+    statsEl.textContent = chatCount === 0
+      ? "No chats yet"
+      : `${plural(chatCount, "chat")} from ${plural(accountCount, "account")}`;
   }
 
   const container = document.getElementById("syncStatusContainer");
   const syncTextEl = document.getElementById("syncText");
 
   if (container && syncTextEl) {
+    // With nothing tracked there is nothing to call synced; a sync problem still shows.
+    container.hidden = chatCount === 0 && !(state.syncStatus && state.syncStatus.ok === false);
     if (state.syncStatus && state.syncStatus.ok === false) {
       container.classList.add("has-issue");
-      syncTextEl.textContent = "Sync issue";
+      syncTextEl.textContent = "Not synced";
 
       let fixLink = document.getElementById("syncFixLink");
       if (!fixLink) {
-        fixLink = document.createElement("a");
+        fixLink = document.createElement("button");
+        fixLink.type = "button";
         fixLink.id = "syncFixLink";
-        fixLink.textContent = "Fix";
-        fixLink.href = "#";
+        fixLink.textContent = "Try again";
         fixLink.addEventListener("click", (e) => {
           e.preventDefault();
           e.stopPropagation();
@@ -381,7 +386,7 @@ function renderStatus() {
               : "Unknown sync error";
           if (
             confirm(
-              `Sync failed: "${errMessage}". Would you like to retry now?`,
+              `Your chat list couldn't be synced: ${errMessage}\n\nTry again now?`,
             )
           ) {
             reloadData();
@@ -392,7 +397,7 @@ function renderStatus() {
     } else {
       container.classList.remove("has-issue");
       let text = "Synced";
-      if (syncQuotaWarning) text = "Synced (near limit)";
+      if (syncQuotaWarning) text = "Synced, storage almost full";
       syncTextEl.textContent = text;
 
       const fixLink = document.getElementById("syncFixLink");
@@ -402,26 +407,18 @@ function renderStatus() {
     }
   }
 
-  const actionArea = document.getElementById("accountActionArea");
+  const indexSection = document.getElementById("indexSection");
   const globalArea = document.getElementById("globalActionArea");
 
   if (state.activeAccountId === "all") {
-    if (actionArea) actionArea.style.display = "none";
+    if (indexSection) indexSection.style.display = "none";
     if (globalArea) {
-      globalArea.style.display = "flex";
+      globalArea.style.display = "";
       const statusText = document.getElementById("globalIndexStatusText");
       const toggleBtn = document.getElementById("globalIndexToggleBtn");
       const isGlobalEnabled = !!state.allAccountsIndexingEnabled;
       if (statusText) statusText.textContent = isGlobalEnabled ? "On" : "Off";
-      if (toggleBtn) {
-        toggleBtn.textContent = isGlobalEnabled ? "Turn Off" : "Turn On";
-        toggleBtn.setAttribute(
-          "data-tooltip",
-          isGlobalEnabled
-            ? "Turn off auto-indexing for all accounts"
-            : "Automatically enable indexing for all accounts when selected"
-        );
-      }
+      if (toggleBtn) toggleBtn.textContent = isGlobalEnabled ? "Turn off" : "Turn on";
     }
     if (indexProgressPollTimer) {
       clearInterval(indexProgressPollTimer);
@@ -429,7 +426,7 @@ function renderStatus() {
     }
   } else {
     if (globalArea) globalArea.style.display = "none";
-    if (actionArea) actionArea.style.display = "flex";
+    if (indexSection) indexSection.style.display = "";
     const account = selectedAccountForActions();
     if (account) {
       updateIndexStatusUI(account);
@@ -438,6 +435,54 @@ function renderStatus() {
       indexProgressPollTimer = null;
     }
   }
+
+  renderAccountSettings();
+}
+
+// Settings > Accounts manages one account at a time: the one picked there, or else
+// the one the list is filtered to (or signed in as).
+function accountForSettings() {
+  return state.accounts[state.settingsAccountId] || selectedAccountForActions() ||
+    Object.values(state.accounts || {})[0] || null;
+}
+
+function renderAccountSettings() {
+  const area = document.getElementById("accountActionArea");
+  const select = document.getElementById("settingsAccountSelect");
+  const account = accountForSettings();
+  if (area) area.style.display = account ? "" : "none";
+  if (!account || !select) return;
+
+  const accounts = Object.values(state.accounts)
+    .sort((a, b) => shortAccountName(a).localeCompare(shortAccountName(b)));
+  select.replaceChildren(...accounts.map((a) => {
+    const option = document.createElement("option");
+    option.value = a.accountId;
+    option.textContent = shortAccountName(a);
+    return option;
+  }));
+  select.value = account.accountId;
+
+  // Only shown in developer mode, where it helps check what a scan stored.
+  const stats = document.getElementById("drawerAccountStats");
+  if (stats) {
+    stats.style.display = window.CCT_DEV_MODE ? "" : "none";
+    if (window.CCT_DEV_MODE) {
+      const show = (id, value) => { document.getElementById(id).textContent = value; };
+      show("statTotalChats", Object.values(state.chats || {}).filter((c) => c.accountId === account.accountId).length);
+      if (window.getAllChatContentForAccount) {
+        window.getAllChatContentForAccount(account.accountId)
+          .then((records) => show("statScannedChats", records.length)).catch(() => {});
+      }
+      if (window.getAllEmbeddings) {
+        window.getAllEmbeddings()
+          .then((all) => show("statEmbeddings", Object.keys(all || {}).filter((k) => k.startsWith(account.accountId + ":")).length))
+          .catch(() => {});
+      }
+    }
+  }
+
+  updateVaultStatusUI(account);
 }
 
 async function captureSessionViaSw(accountId, email, orgId) {
@@ -453,7 +498,7 @@ async function captureSessionViaSw(accountId, email, orgId) {
   if (window.CctVault && window.CctVault.captureSession) {
     return await window.CctVault.captureSession(accountId, email, orgId);
   }
-  return { ok: false, error: "Vault unavailable" };
+  return { ok: false, error: "Saved logins are unavailable" };
 }
 
 async function restoreSessionViaSw(accountId) {
@@ -467,7 +512,7 @@ async function restoreSessionViaSw(accountId) {
   if (window.CctVault && window.CctVault.restoreSession) {
     return await window.CctVault.restoreSession(accountId);
   }
-  return { ok: false, error: "Vault unavailable" };
+  return { ok: false, error: "Saved logins are unavailable" };
 }
 
 // Claude tabs that are already open still show the previous account's sidebar and would
@@ -492,7 +537,6 @@ async function stopIndexing(accountId) {
 async function updateVaultStatusUI(account) {
   const vaultContainer = document.getElementById("vaultStatusContainer");
   if (!vaultContainer || !account) return;
-  vaultContainer.replaceChildren();
 
   const isCurrent = account.accountId === state.currentAccountId;
   let hasSaved = false;
@@ -507,109 +551,72 @@ async function updateVaultStatusUI(account) {
     }
   }
 
-  // Left status label
-  const statusLabel = document.createElement("div");
-  statusLabel.style.display = "flex";
-  statusLabel.style.alignItems = "center";
-  statusLabel.style.gap = "6px";
-  statusLabel.style.minWidth = "0";
+  // The picker may have moved to another account while the vault was being read.
+  const shown = accountForSettings();
+  if (!shown || shown.accountId !== account.accountId) return;
 
-  if (isCurrent) {
-    const text = document.createElement("span");
-    text.textContent = "Active in browser";
-    const badge = document.createElement("span");
-    badge.className = "acct-item-badge active";
-    badge.textContent = "Current";
-    statusLabel.append(text, badge);
-  } else if (hasSaved) {
-    const text = document.createElement("span");
-    text.textContent = "Ready in Vault";
-    const badge = document.createElement("span");
-    badge.className = "acct-item-badge vault";
-    badge.textContent = "⚡ Ready";
-    statusLabel.append(text, badge);
-  } else if (isExpired) {
-    const text = document.createElement("span");
-    text.textContent = "Session Expired";
-    const badge = document.createElement("span");
-    badge.className = "acct-item-badge expired";
-    badge.textContent = "⚠️ Re-login";
-    statusLabel.append(text, badge);
-  } else {
-    const text = document.createElement("span");
-    text.textContent = "No saved session";
-    const badge = document.createElement("span");
-    badge.className = "acct-item-badge";
-    badge.style.background = "rgb(var(--ink) / 0.06)";
-    badge.style.color = "var(--muted)";
-    badge.textContent = "Needs Login";
-    statusLabel.append(text, badge);
-  }
+  const statusLabel = document.createElement("span");
+  statusLabel.textContent = isCurrent
+    ? "Signed in on claude.ai now"
+    : hasSaved
+      ? "Saved, so you can switch without signing in"
+      : isExpired
+        ? "Expired. Log in again to save it."
+        : "None yet. Log in once to save it.";
 
   // Right actions row
   const actionsRow = document.createElement("div");
-  actionsRow.style.display = "flex";
-  actionsRow.style.alignItems = "center";
-  actionsRow.style.gap = "6px";
+  actionsRow.className = "btn-group";
 
   // 1. Sync Chats button (available if hasSaved or isCurrent)
   const syncBtn = document.createElement("button");
-  syncBtn.className = "index-btn primary has-tooltip";
-  syncBtn.textContent = "Sync Chats";
-  syncBtn.setAttribute(
-    "data-tooltip",
-    "Sync latest chats headlessly in background without switching accounts"
-  );
+  syncBtn.type = "button";
+  syncBtn.className = "btn";
+  syncBtn.textContent = "Sync chats";
+  syncBtn.title = "Update this account's chats without switching to it";
   syncBtn.onclick = async () => {
     syncBtn.disabled = true;
-    syncBtn.textContent = "Syncing...";
+    syncBtn.textContent = "Syncing…";
     try {
       const res = await chrome.runtime.sendMessage({
         type: "VAULT_SYNC_ACCOUNT",
         targetAccountId: account.accountId,
       });
       if (res && res.ok) {
-        syncBtn.textContent = `✓ Synced ${res.syncedCount || 0}`;
+        syncBtn.textContent = `Synced ${plural(res.syncedCount || 0, "chat")}`;
         await reloadData();
         setTimeout(() => {
           render();
         }, 1800);
       } else if (res && res.expired) {
-        syncBtn.textContent = "Expired";
-        alert("Session for this account has expired. Please switch or log in once to re-authenticate.");
+        alert("This account's saved login has expired. Log in to it again, then sync.");
         await reloadData();
         render();
       } else if (res && res.needsLogin) {
-        syncBtn.textContent = "Needs Login";
-        alert("No saved session found in vault. Please switch or log in to this account once to enable background sync.");
+        alert("There's no saved login for this account yet. Log in to it once, then sync.");
         render();
       } else {
-        syncBtn.textContent = "Failed";
-        alert(res?.error || "Sync failed. Please check your internet connection.");
+        syncBtn.textContent = "Not synced";
+        alert(res?.error || "Couldn't sync. Check your internet connection and try again.");
         setTimeout(() => {
           render();
         }, 1800);
       }
     } catch (err) {
-      syncBtn.textContent = "Error";
+      syncBtn.textContent = "Not synced";
       setTimeout(() => {
         render();
       }, 1800);
     }
   };
-  actionsRow.appendChild(syncBtn);
+  if (hasSaved || isCurrent) actionsRow.appendChild(syncBtn);
 
   // 2. Switch button (only if not current)
   if (!isCurrent) {
     const switchBtn = document.createElement("button");
-    switchBtn.className = "index-btn has-tooltip";
-    switchBtn.textContent = "Switch";
-    switchBtn.setAttribute(
-      "data-tooltip",
-      hasSaved
-        ? "Instantly switch browser session to this account"
-        : "Log in to this account to save it into the vault"
-    );
+    switchBtn.type = "button";
+    switchBtn.className = "btn btn-primary";
+    switchBtn.textContent = hasSaved ? "Switch" : "Log in";
     switchBtn.onclick = async () => {
       if (hasSaved) {
         if (state.currentAccountId) {
@@ -634,6 +641,13 @@ async function updateVaultStatusUI(account) {
 
       // Standard OAuth login flow fallback
       const prevAccount = state.accounts[state.currentAccountId] || {};
+      if (state.accounts[state.currentAccountId] && !confirm(
+        `Log in to ${shortAccountName(account)}?\n\n` +
+        `This signs you out of ${shortAccountName(prevAccount)} here first, including in other open Claude tabs.`,
+      )) {
+        render(); // a failed restore may have marked this login as expired
+        return;
+      }
       state.currentAccountId = account.accountId;
       await storageSet({
         currentAccountId: account.accountId,
@@ -660,43 +674,16 @@ async function updateVaultStatusUI(account) {
     actionsRow.appendChild(switchBtn);
   }
 
-  vaultContainer.append(statusLabel, actionsRow);
+  vaultContainer.replaceChildren(statusLabel, actionsRow);
+}
+
+function scannedText(timestamp) {
+  return `Scanned ${formatChatDate(timestamp).replace("Yesterday", "yesterday")}`;
 }
 
 async function updateIndexStatusUI(account) {
-  const drawerAccountNameEl = document.getElementById("drawerAccountName");
-  if (drawerAccountNameEl && account) {
-    drawerAccountNameEl.textContent = shortAccountName(account);
-  }
-  await updateVaultStatusUI(account);
-
-  const drawerAccountStats = document.getElementById("drawerAccountStats");
-  const statTotalChats = document.getElementById("statTotalChats");
-  const statScannedChats = document.getElementById("statScannedChats");
-  const statEmbeddings = document.getElementById("statEmbeddings");
-  
-  if (drawerAccountStats && account) {
-    const totalChats = Object.values(state.chats || {}).filter(c => c.accountId === account.accountId).length;
-    if (statTotalChats) statTotalChats.textContent = totalChats;
-    // Only show the stats panel in developer mode (not visible to regular users).
-    drawerAccountStats.style.display = window.CCT_DEV_MODE ? "flex" : "none";
-    
-    if (window.CCT_DEV_MODE) {
-      if (statScannedChats && window.getAllChatContentForAccount) {
-        window.getAllChatContentForAccount(account.accountId).then(records => {
-          statScannedChats.textContent = records.length;
-        }).catch(() => {});
-      }
-      
-      if (statEmbeddings && window.getAllEmbeddings) {
-        window.getAllEmbeddings().then(allEmbeddings => {
-          const prefix = account.accountId + ":";
-          const count = Object.keys(allEmbeddings || {}).filter(k => k.startsWith(prefix)).length;
-          statEmbeddings.textContent = count;
-        }).catch(() => {});
-      }
-    }
-  }
+  const indexAccountName = document.getElementById("indexAccountName");
+  if (indexAccountName) indexAccountName.textContent = shortAccountName(account);
 
   let statusContainer = document.getElementById("indexStatusContainer");
   if (!statusContainer) return;
@@ -725,12 +712,12 @@ async function updateIndexStatusUI(account) {
 
     if (!isEnabled) {
       const label = document.createElement("span");
-      label.textContent = "Search inside messages: Off";
+      label.textContent = "Off";
 
       const enableBtn = document.createElement("button");
-      enableBtn.className = "index-btn has-tooltip";
-      enableBtn.textContent = "Turn On";
-      enableBtn.setAttribute("data-tooltip", "Enable indexing for this account");
+      enableBtn.type = "button";
+      enableBtn.className = "btn";
+      enableBtn.textContent = "Turn on";
       enableBtn.onclick = async () => {
         state.allowedIndexingAccounts.push(account.accountId);
         await persistData();
@@ -745,18 +732,18 @@ async function updateIndexStatusUI(account) {
     const statusLabel = document.createElement("span");
 
     const disableBtn = document.createElement("button");
-    disableBtn.className = "index-btn has-tooltip";
-    disableBtn.textContent = "Turn Off";
-    disableBtn.setAttribute("data-tooltip", "Turn off indexing & delete local database");
+    disableBtn.type = "button";
+    disableBtn.className = "btn";
+    disableBtn.textContent = "Turn off";
     disableBtn.onclick = async () => {
       if (state.allAccountsIndexingEnabled) {
-        alert("All-account indexing is currently enabled. Turn off 'Auto-index all accounts' under 'All Accounts Settings' first to manage individual accounts.");
+        alert('Every account is being scanned. To turn off just this one, choose "All accounts" next to the search box and turn off "Scan every account" first.');
         return;
       }
 
       if (
         confirm(
-          "Turn off message search for this account? This will delete the local search database for this account.",
+          "Turn off message search for this account? The messages saved for searching are deleted from this browser.",
         )
       ) {
         state.allowedIndexingAccounts = state.allowedIndexingAccounts.filter(
@@ -789,27 +776,26 @@ async function updateIndexStatusUI(account) {
       }
 
       if (lastIndexedAt > 0) {
-        statusLabel.textContent = `Scanned ${formatChatDate(lastIndexedAt)}`;
+        statusLabel.textContent = scannedText(lastIndexedAt);
       } else {
-        statusLabel.textContent = "Search inside messages: Ready";
+        statusLabel.textContent = "On, not scanned yet";
       }
 
       const indexBtn = document.createElement("button");
-      indexBtn.className = "index-btn has-tooltip";
-      indexBtn.textContent = "Scan Chats";
-      indexBtn.setAttribute("data-tooltip", "Download chat history locally so it can be searched");
+      indexBtn.type = "button";
+      indexBtn.className = "btn";
+      indexBtn.textContent = "Scan chats";
       indexBtn.onclick = () => triggerIndexing(account);
 
       const actionsRow = document.createElement("div");
-      actionsRow.style.display = "flex";
-      actionsRow.style.gap = "6px";
+      actionsRow.className = "btn-group";
       actionsRow.append(indexBtn, disableBtn);
 
       statusContainer.append(statusLabel, actionsRow);
     } else if (q.status === "running" || q.status === "paused-tab-hidden") {
       const total =
         q.doneChatIds.length + q.pendingChatIds.length + q.failedChatIds.length;
-      statusLabel.textContent = `Scanning: ${q.doneChatIds.length} of ${total} chats`;
+      statusLabel.textContent = `Scanned ${q.doneChatIds.length} of ${total} chats`;
 
       statusContainer.append(statusLabel, disableBtn);
 
@@ -817,21 +803,20 @@ async function updateIndexStatusUI(account) {
         indexProgressPollTimer = setInterval(renderIndexStatus, 1500);
       }
     } else if (q.status === "paused-ratelimited") {
-      statusLabel.textContent = "Paused (Claude rate limit)";
+      statusLabel.textContent = "Paused because Claude is limiting requests. It continues on its own.";
       statusContainer.append(statusLabel, disableBtn);
     } else if (q.status === "complete") {
       const d = new Date(q.startedAt || Date.now());
-      statusLabel.textContent = `Scanned ${formatChatDate(d.getTime())}`;
+      statusLabel.textContent = scannedText(d.getTime());
 
       const reindexBtn = document.createElement("button");
-      reindexBtn.className = "index-btn has-tooltip";
-      reindexBtn.textContent = "Rescan";
-      reindexBtn.setAttribute("data-tooltip", "Rescan chat history to update search database");
+      reindexBtn.type = "button";
+      reindexBtn.className = "btn";
+      reindexBtn.textContent = "Scan again";
       reindexBtn.onclick = () => triggerIndexing(account);
 
       const actionsRow = document.createElement("div");
-      actionsRow.style.display = "flex";
-      actionsRow.style.gap = "6px";
+      actionsRow.className = "btn-group";
       actionsRow.append(reindexBtn, disableBtn);
 
       statusContainer.append(statusLabel, actionsRow);
@@ -853,14 +838,14 @@ async function updateIndexStatusUI(account) {
     if (count > 0) {
       embeddingActionsRow.style.display = "flex";
       if (embeddingCountLabel) {
-        embeddingCountLabel.textContent = `${count} embedding${count === 1 ? "" : "s"} stored`;
+        embeddingCountLabel.textContent = `${plural(count, "chat")} can be found by meaning`;
       }
       if (deleteEmbeddingsBtn) {
         // Remove any previous listener by cloning the button
         const fresh = deleteEmbeddingsBtn.cloneNode(true);
         deleteEmbeddingsBtn.replaceWith(fresh);
         fresh.addEventListener("click", async () => {
-          if (!confirm(`Delete all ${count} stored embeddings for ${shortAccountName(account)}? Semantic search will fall back to keyword-only until you rescan.`)) return;
+          if (!confirm(`Remove the data for searching ${shortAccountName(account)} by meaning? Searching for exact words still works. Scan again to get it back.`)) return;
           if (window.deleteEmbeddingsForAccount) {
             await window.deleteEmbeddingsForAccount(account.accountId);
           }
@@ -889,14 +874,14 @@ async function triggerIndexing(account, isAuto = false) {
     if (!isAuto) {
       const statusContainer = document.getElementById("indexStatusContainer");
       if (statusContainer) {
-        statusContainer.textContent = "Please open claude.ai first to start indexing.";
+        statusContainer.textContent = "Open claude.ai in a tab first, then scan.";
       }
     }
     return;
   }
 
   const statusContainer = document.getElementById("indexStatusContainer");
-  if (statusContainer) statusContainer.textContent = "Starting...";
+  if (statusContainer) statusContainer.textContent = "Starting…";
 
   // The content script will fetch the orgId if we don't have it.
   // Only pass the API key if the user has semantic or hybrid mode enabled.
@@ -916,7 +901,7 @@ async function triggerIndexing(account, isAuto = false) {
     .catch((err) => {
       if (!isAuto) {
         if (statusContainer) {
-          statusContainer.textContent = "Could not reach Claude tab. Please refresh claude.ai and try again.";
+          statusContainer.textContent = "The claude.ai tab didn't answer. Reload it, then scan again.";
         }
       } else {
         console.warn("[CCT] Auto-indexing call failed: could not reach Claude tab.", err);
@@ -939,14 +924,17 @@ function renderFilters() {
   // Helper to add list item
   const addMenuItem = (label, accountId, color) => {
     const li = document.createElement("li");
-    li.role = "option";
-    li.tabIndex = 0;
     li.dataset.value = accountId;
     const isSelected = state.activeAccountId === accountId;
-    li.setAttribute("aria-selected", String(isSelected));
     if (isSelected) {
       li.className = "active";
     }
+
+    // The account's own actions sit next to this button, not inside it.
+    const pick = document.createElement("button");
+    pick.type = "button";
+    pick.className = "acct-select";
+    if (isSelected) pick.setAttribute("aria-current", "true");
 
     const dot = document.createElement("span");
     dot.className = "acct-dot";
@@ -956,34 +944,23 @@ function renderFilters() {
     text.textContent = label;
     text.className = "acct-item-text";
 
-    li.append(dot, text);
+    pick.append(dot, text);
+    li.appendChild(pick);
 
     if (accountId !== "all") {
       const isCur = accountId === state.currentAccountId;
       const vMeta = state.vaultMeta && state.vaultMeta[accountId];
       const hasVault = vMeta && !vMeta.expired;
 
-      if (isCur) {
+      const note = isCur ? "Signed in" : hasVault ? "" : vMeta ? "Login expired" : "No saved login";
+      if (note) {
         const badge = document.createElement("span");
-        badge.className = "acct-item-badge active";
-        badge.textContent = "Active";
-        badge.title = "Currently active session in browser";
-        li.appendChild(badge);
-      } else if (hasVault) {
-        const badge = document.createElement("span");
-        badge.className = "acct-item-badge vault";
-        badge.textContent = "⚡";
-        badge.title = "Session saved in vault: switch & sync ready";
-        li.appendChild(badge);
-      } else if (vMeta && vMeta.expired) {
-        const badge = document.createElement("span");
-        badge.className = "acct-item-badge expired";
-        badge.textContent = "Expired";
-        badge.title = "Session expired; re-authenticate to restore vault";
-        li.appendChild(badge);
+        badge.className = "acct-item-note";
+        badge.textContent = note;
+        pick.appendChild(badge);
       }
 
-      // Actions container for hover icon buttons (Option 1)
+      // Icon buttons, shown while the row is hovered or has focus
       const actions = document.createElement("div");
       actions.className = "acct-item-actions";
 
@@ -992,8 +969,8 @@ function renderFilters() {
         const switchBtn = document.createElement("button");
         switchBtn.className = "acct-action-btn switch";
         switchBtn.type = "button";
-        switchBtn.title = `Switch active session to ${label}`;
-        switchBtn.setAttribute("aria-label", `Switch active session to ${label}`);
+        switchBtn.title = `Switch to ${label}`;
+        switchBtn.setAttribute("aria-label", `Switch to ${label}`);
         switchBtn.innerHTML = `<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 16V4m0 0L3 8m4-4l4 4m10 4v12m0 0l4-4m-4 4l-4-4"/></svg>`;
         switchBtn.onclick = async (e) => {
           e.stopPropagation();
@@ -1012,10 +989,10 @@ function renderFilters() {
                 await reloadData();
                 render();
               } else {
-                alert("Could not switch session: " + (res?.error || "Unknown error"));
+                alert(`Couldn't switch to ${label}: ${res?.error || "unknown error"}`);
               }
           } catch (switchErr) {
-            alert("Switch error: " + (switchErr && switchErr.message ? switchErr.message : String(switchErr)));
+            alert(`Couldn't switch to ${label}: ${switchErr && switchErr.message ? switchErr.message : String(switchErr)}`);
           } finally {
             switchBtn.disabled = false;
           }
@@ -1028,8 +1005,8 @@ function renderFilters() {
         const syncBtn = document.createElement("button");
         syncBtn.className = "acct-action-btn sync";
         syncBtn.type = "button";
-        syncBtn.title = `Sync chats from ${label} in background`;
-        syncBtn.setAttribute("aria-label", `Sync chats from ${label} in background`);
+        syncBtn.title = `Sync chats from ${label}`;
+        syncBtn.setAttribute("aria-label", `Sync chats from ${label}`);
         syncBtn.innerHTML = `<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 7h-4.6a6 6 0 0 0-10 2M4 17h4.6a6 6 0 0 0 10-2M20 7l-3-3M20 7l-3 3M4 17l3 3M4 17l3-3"/></svg>`;
         syncBtn.onclick = async (e) => {
           e.stopPropagation();
@@ -1042,12 +1019,12 @@ function renderFilters() {
             if (res && res.ok) {
               await reloadData();
             } else if (res && res.expired) {
-              alert("Session expired for this account. Please re-authenticate.");
+              alert(`The saved login for ${label} has expired. Log in to it again, then sync.`);
             } else {
-              alert("Sync failed: " + (res?.error || "Unknown error"));
+              alert(`Couldn't sync ${label}: ${res?.error || "unknown error"}`);
             }
           } catch (syncErr) {
-            alert("Sync error: " + (syncErr && syncErr.message ? syncErr.message : String(syncErr)));
+            alert(`Couldn't sync ${label}: ${syncErr && syncErr.message ? syncErr.message : String(syncErr)}`);
           } finally {
             syncBtn.disabled = false;
           }
@@ -1063,22 +1040,19 @@ function renderFilters() {
     const selectAccount = (e) => {
       e.stopPropagation();
       state.activeAccountId = accountId;
+      state.settingsAccountId = "";
       menu.style.display = "none";
       const container = document.getElementById("acctFilterContainer");
       if (container) container.classList.remove("open");
       const trigger = document.getElementById("acctFilterTrigger");
-      if (trigger) trigger.setAttribute("aria-expanded", "false");
+      if (trigger) {
+        trigger.setAttribute("aria-expanded", "false");
+        trigger.focus();
+      }
       render();
     };
 
-    li.addEventListener("click", selectAccount);
-    li.addEventListener("keydown", (e) => {
-      if (e.target !== li) return;
-      if (e.key === "Enter" || e.key === " ") {
-        e.preventDefault();
-        selectAccount(e);
-      }
-    });
+    pick.addEventListener("click", selectAccount);
 
     menu.appendChild(li);
   };
@@ -1107,7 +1081,7 @@ function renderFilters() {
   const triggerDot = document.getElementById("acctTriggerDot");
 
   if (state.activeAccountId === "all") {
-    if (triggerLabel) triggerLabel.textContent = "All Accounts";
+    if (triggerLabel) triggerLabel.textContent = "All accounts";
     if (triggerDot) triggerDot.style.backgroundColor = "#a0a0a5";
   } else {
     const activeAcct = state.accounts[state.activeAccountId];
@@ -1120,7 +1094,7 @@ function renderFilters() {
 }
 
 function updateDynamicAccent() {
-  let resolvedColor = "#d97706";
+  let resolvedColor = ACCOUNT_COLORS[0];
   if (state.activeAccountId && state.activeAccountId !== "all" && state.accounts[state.activeAccountId]?.color) {
     resolvedColor = state.accounts[state.activeAccountId].color;
   } else if (state.currentAccountId && state.accounts[state.currentAccountId]?.color) {
@@ -1133,8 +1107,10 @@ function renderCurrentAccount() {
   const currentAccount = state.accounts[state.currentAccountId];
   const nameEl = document.getElementById("currentAccountName");
   if (nameEl) {
-    nameEl.textContent = currentAccountDisplay(currentAccount);
+    nameEl.textContent = currentAccount ? shortAccountName(currentAccount) : "";
   }
+  const pill = document.getElementById("currentAccountPill");
+  if (pill) pill.hidden = !currentAccount;
   const curColor = currentAccount?.color || "#22c55e";
   document.documentElement.style.setProperty("--current-acct-color", curColor);
   updateDynamicAccent();
@@ -1186,9 +1162,8 @@ async function openChat(chat) {
     const accountName = shortAccountName(chatAccount);
     const currentName = shortAccountName(currentAccount);
     const message =
-      `Switching from "${currentName}" to "${accountName}".\n\n` +
-      `Warning: This will clear your Claude and Anthropic session cookies, which may log out other active Claude tabs.\n\n` +
-      `Do you want to continue?`;
+      `Log in to ${accountName} to open this chat?\n\n` +
+      `This signs you out of ${currentName} here first, including in other open Claude tabs.`;
     if (!confirm(message)) {
       return;
     }
@@ -1238,17 +1213,6 @@ async function clearClaudeSession() {
   await window.CctVault.clearClaudeCookies();
 }
 
-function createOpenIcon() {
-  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-  svg.setAttribute("viewBox", "0 0 24 24");
-  svg.setAttribute("aria-hidden", "true");
-
-  const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
-  path.setAttribute("d", "M7 17 17 7M9 7h8v8");
-  svg.appendChild(path);
-  return svg;
-}
-
 function createStarIcon(isStarred) {
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   svg.setAttribute("viewBox", "0 0 24 24");
@@ -1277,21 +1241,18 @@ function makeChatItem(chat) {
 
   const item = document.createElement("div");
   item.className = "chat-item";
-  item.setAttribute("role", "button");
-  item.setAttribute("tabindex", "0");
-  item.classList.toggle(
-    "account-mismatch",
-    !canOpenWithoutMismatchWarning(chat),
-  );
   item.classList.toggle("is-starred", isStarred);
 
   const dot = document.createElement("span");
   dot.className = "account-dot";
   dot.style.background = account.color || "#888";
-  dot.title = account.email || shortAccountName(account) || "Unknown account";
 
-  const info = document.createElement("span");
+  // Opens the chat. The row's click handler does the work, so the whole row is a target
+  // for the mouse while the keyboard gets one real button beside the star button.
+  const info = document.createElement("button");
+  info.type = "button";
   info.className = "chat-info";
+  info.dataset.focusKey = `open:${chat.storageId}`;
 
   const title = document.createElement("span");
   title.className = "chat-title";
@@ -1309,25 +1270,23 @@ function makeChatItem(chat) {
   const acctName = shortAccountName(account);
   const isMatch = canOpenWithoutMismatchWarning(chat);
   const badge = document.createElement("span");
-  badge.className = "chat-account-tag";
+  badge.className = "chat-account";
   badge.textContent = acctName;
-  if (isMatch) {
-    badge.classList.add("current-account");
-    badge.title = `Account: ${acctName} (Active session)`;
-  } else {
-    badge.classList.add("other-account");
-    badge.title = `Switch to ${acctName} to open`;
-  }
+  if (account.color) badge.style.setProperty("--row-acct", account.color);
 
-  meta.append(dateSpan, badge);
+  // Say what the click does: only an account with a saved login can be switched to directly.
+  const savedLogin = state.vaultMeta && state.vaultMeta[chat.accountId];
+  const action = document.createElement("span");
+  action.className = "chat-action";
+  action.classList.toggle("is-switch", !isMatch);
+  action.textContent = isMatch
+    ? "Open"
+    : savedLogin && !savedLogin.expired ? "Switch and open" : "Log in and open";
 
-  const mark = document.createElement("span");
-  mark.className = "open-mark";
-  mark.appendChild(createOpenIcon());
-  mark.setAttribute("aria-hidden", "true");
+  meta.append(dateSpan, " ", badge, " ", action); // the spaces separate them for screen readers
 
   if (chat._snippet) {
-    const snippetEl = document.createElement("div");
+    const snippetEl = document.createElement("span");
     snippetEl.className = "chat-snippet";
     const qTokens = state.query.trim().split(/\s+/).filter((t) => t.length >= 2);
     if (qTokens.length > 0) {
@@ -1351,37 +1310,30 @@ function makeChatItem(chat) {
     } else {
       snippetEl.textContent = chat._snippet;
     }
-    info.append(title, meta, snippetEl);
+    info.append(title, " ", meta, " ", snippetEl);
   } else {
-    info.append(title, meta);
+    info.append(title, " ", meta);
   }
 
-  // Star button — sits between info and open-mark
+  // Star button
   const starBtn = document.createElement("button");
   starBtn.type = "button";
   starBtn.className = "star-btn";
-  starBtn.setAttribute("aria-label", isStarred ? "Unstar chat" : "Star chat");
+  starBtn.setAttribute("aria-label", `Star ${chat.title || "Untitled Chat"}`);
+  starBtn.setAttribute("aria-pressed", String(isStarred));
+  starBtn.title = isStarred ? "Remove star" : "Star";
+  starBtn.dataset.focusKey = `star:${chat.storageId}`;
   starBtn.appendChild(createStarIcon(isStarred));
   starBtn.addEventListener("click", (e) => {
     e.stopPropagation(); // don't open the chat when clicking the star
     toggleStar(chat.storageId);
   });
 
-  item.append(dot, info, starBtn, mark);
-  item.title = !canOpenWithoutMismatchWarning(chat)
-    ? `${chat.title || "Untitled Chat"} - requires ${acctName}`
-    : chat.title || "";
+  item.append(dot, info, starBtn);
+  info.title = [chat.title, account.email].filter(Boolean).join("\n");
 
   item.addEventListener("click", () => {
     openChat(chat);
-  });
-
-  item.addEventListener("keydown", (e) => {
-    if (e.target !== item) return;
-    if (e.key === "Enter" || e.key === " ") {
-      e.preventDefault();
-      openChat(chat);
-    }
   });
 
   return item;
@@ -1522,11 +1474,14 @@ function renderChats() {
           console.warn("Semantic search failed:", err);
           // As above: a late failure must not overwrite the results of a newer search.
           if (state.query.trim() !== queryRaw || state.activeAccountId !== activeAccountAtTrigger || state.searchMode !== searchModeAtTrigger) return;
-          const isRateLimit = String(err).includes('RATE_LIMITED') || String(err).includes('429');
-          summary.textContent = isRateLimit
-            ? "Semantic search paused (Rate Limited). Showing keyword results."
-            : "Semantic search failed. Showing keyword results.";
-          summary.classList.add("rate-limit-warning");
+          const showNote = () => {
+            const isRateLimit = String(err).includes('RATE_LIMITED') || String(err).includes('429');
+            summary.textContent = isRateLimit
+              ? "Gemini is limiting requests, so these match your exact words."
+              : "Couldn't search by meaning, so these match your exact words.";
+            summary.classList.add("is-warning");
+          };
+          showNote();
           if (state.searchMode === "semantic") {
             const contentResults = (window.searchContent && searchIndexHandle)
               ? window.searchContent(searchIndexHandle, queryRaw, state.activeAccountId)
@@ -1544,6 +1499,7 @@ function renderChats() {
             }
             fallbackChats.sort((a, b) => (b._score || 0) - (a._score || 0));
             _renderChatListItems(list, summary, fallbackChats);
+            showNote(); // the render above replaced it with the match count
           }
         });
     }
@@ -1581,62 +1537,106 @@ function renderChats() {
       // Title-matched entries that had no content score get _score=undefined, treated as 0.
       allChats.sort((a, b) => (b._score || 0) - (a._score || 0));
     } else {
-       list.replaceChildren();
-       const loading = document.createElement("div");
+       rememberListFocus(list);
+       const loading = document.createElement("p");
        loading.className = "empty-state";
-       loading.textContent = "Searching semantically...";
-       list.appendChild(loading);
+       loading.textContent = "Searching by meaning…";
+       list.replaceChildren(loading);
+       summary.textContent = "";
        return;
     }
   }
 
   _renderChatListItems(list, summary, allChats);
   if (queryRaw && searchIndexHandle && window.searchContent && state.searchMode === "hybrid" && isSemanticPossible) {
-    summary.textContent = summary.textContent.replace(" (Hybrid ⚡)", " (Searching semantically...)");
+    summary.textContent += ", still searching by meaning…";
   }
   if (queryRaw && searchIndexHandle && window.searchContent && state.searchMode === "semantic" && !isSemanticPossible) {
-    summary.textContent = summary.textContent.replace(" (Semantic ⚡)", " (Text). Semantic search needs a Gemini API key in settings.");
-    summary.classList.add("rate-limit-warning");
+    summary.textContent += " for your exact words. To search by meaning, add a Gemini API key in settings.";
+    summary.classList.add("is-warning");
   }
+}
+
+// Rebuilding the list destroys the focused row. Remember which control had focus (a star,
+// say) and give it back once that control is on screen again, unless focus has moved on.
+let listFocusKey = null;
+
+function rememberListFocus(list) {
+  const active = document.activeElement;
+  if (list.contains(active)) listFocusKey = active.dataset.focusKey || null;
+}
+
+function restoreListFocus(list) {
+  if (!listFocusKey) return;
+  if (document.activeElement && document.activeElement !== document.body) {
+    listFocusKey = null;
+    return;
+  }
+  const target = [...list.querySelectorAll("[data-focus-key]")].find((el) => el.dataset.focusKey === listFocusKey);
+  if (!target) return; // e.g. still searching; a later render may bring it back
+  // A chat starred into the collapsed Starred section can't take focus; its header can.
+  (target.closest("[inert]") ? list.querySelector(".section-header-collapsible") : target).focus();
+  listFocusKey = null;
+}
+
+function emptyState(title, text, actionLabel, onAction) {
+  const empty = document.createElement("div");
+  empty.className = "empty-state";
+  const heading = document.createElement("h2");
+  heading.textContent = title;
+  empty.appendChild(heading);
+  if (text) {
+    const p = document.createElement("p");
+    p.textContent = text;
+    empty.appendChild(p);
+  }
+  if (actionLabel) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "btn btn-primary";
+    button.textContent = actionLabel;
+    button.addEventListener("click", onAction);
+    empty.appendChild(button);
+  }
+  return empty;
 }
 
 // Extracted renderer so the hybrid-search async re-render path can reuse it.
 function _renderChatListItems(list, summary, allChats) {
+  rememberListFocus(list);
   list.replaceChildren();
-  summary.classList.remove("rate-limit-warning");
+  summary.classList.remove("is-warning");
 
-  let modeSuffix = "";
-  if (state.query.trim()) {
-    if (state.searchMode === "text") {
-      modeSuffix = " (Text)";
-    } else if (state.searchMode === "semantic") {
-      modeSuffix = " (Semantic \u26a1)";
-    } else {
-      modeSuffix = " (Hybrid \u26a1)";
-    }
-  }
-
-  if (state.query.trim()) {
-    summary.style.display = "block";
-    summary.textContent = `${allChats.length} match${allChats.length === 1 ? "" : "es"}${modeSuffix}`;
-  } else {
-    summary.style.display = "none";
-    summary.textContent = "";
-  }
+  summary.textContent = state.query.trim()
+    ? `${allChats.length} match${allChats.length === 1 ? "" : "es"}`
+    : "";
 
   if (allChats.length === 0) {
-    const empty = document.createElement("div");
-    empty.className = "empty-state";
-    empty.textContent =
-      Object.keys(state.chats || {}).length === 0
-        ? "Open Claude.ai to start tracking visible chats."
-        : "No chats match this view.";
-    list.appendChild(empty);
+    if (Object.keys(state.chats || {}).length === 0) {
+      list.appendChild(emptyState(
+        "Your Claude chats will show up here",
+        "Open claude.ai and they're added as you use it. To add another account, sign in to it there once.",
+        "Open Claude",
+        () => chrome.tabs.create({ url: "https://claude.ai/" }),
+      ));
+    } else if (state.query.trim()) {
+      list.appendChild(emptyState(
+        "No matching chats",
+        state.activeAccountId === "all"
+          ? "Try fewer or different words."
+          : "Try different words, or search all accounts.",
+      ));
+    } else {
+      list.appendChild(emptyState(
+        "No chats from this account yet",
+        "Open claude.ai while signed in to it, and its chats are added here.",
+      ));
+    }
     return;
   }
 
   function appendSectionHeader(label) {
-    const header = document.createElement("div");
+    const header = document.createElement("h2");
     header.className = "section-header";
     header.textContent = label;
     list.appendChild(header);
@@ -1653,11 +1653,10 @@ function _renderChatListItems(list, summary, allChats) {
     starredHeader.className = "section-header section-header-collapsible";
     starredHeader.setAttribute("aria-expanded", String(isExpanded));
     starredHeader.setAttribute("aria-controls", "starredChatWrapper");
-    starredHeader.title = isExpanded ? "Collapse Starred chats" : "Expand Starred chats";
 
     const titleSpan = document.createElement("span");
     titleSpan.className = "section-header-title";
-    titleSpan.textContent = `Starred · ${starredChats.length}`;
+    titleSpan.textContent = `Starred (${starredChats.length})`;
 
     const chevronSvg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
     chevronSvg.setAttribute("class", "section-chevron");
@@ -1677,6 +1676,7 @@ function _renderChatListItems(list, summary, allChats) {
 
     const inner = document.createElement("div");
     inner.className = "starred-collapsible-inner";
+    inner.inert = !isExpanded; // collapsed rows are only visually hidden
 
     starredChats.forEach((chat) => inner.appendChild(makeChatItem(chat)));
     wrapper.appendChild(inner);
@@ -1687,7 +1687,7 @@ function _renderChatListItems(list, summary, allChats) {
       state.starredExpanded = nextExpanded;
       wrapper.classList.toggle("is-expanded", nextExpanded);
       starredHeader.setAttribute("aria-expanded", String(nextExpanded));
-      starredHeader.title = nextExpanded ? "Collapse Starred chats" : "Expand Starred chats";
+      inner.inert = !nextExpanded;
       try {
         localStorage.setItem("cct_starred_expanded", String(nextExpanded));
       } catch (_) {}
@@ -1695,20 +1695,24 @@ function _renderChatListItems(list, summary, allChats) {
     });
   }
 
+  // Search results are ordered by relevance, so day headings would repeat out of order.
+  const groupByDay = !state.query.trim();
   let currentGroup = null;
   normalChats.forEach((chat) => {
     const displayTs =
       chat.serverUpdatedAt || chat.sectionTimestamp || chat.lastSeen;
     const groupLabel = getDayGroup(displayTs);
-    if (groupLabel !== currentGroup) {
+    if (groupByDay && groupLabel !== currentGroup) {
       currentGroup = groupLabel;
       appendSectionHeader(currentGroup);
     }
     list.appendChild(makeChatItem(chat));
   });
+
+  restoreListFocus(list);
 }
 
-// IMP-05: update the quota bar in the header to show sync storage usage.
+// IMP-05: update the bar in Settings > Accounts to show sync storage usage.
 // Sets the syncQuotaWarning flag read by renderStatus() — does NOT mutate statusText directly.
 async function updateQuotaDisplay() {
   if (!hasSyncApi() || !chrome.storage.sync.getBytesInUse) return;
@@ -1725,9 +1729,8 @@ async function updateQuotaDisplay() {
       pct > 85 ? "#D9784A" : pct > 60 ? "#C9A227" : "#45A878";
     const pctText = document.getElementById("quotaPercentText");
     if (pctText) {
-      pctText.textContent = `${pct}% (${Math.round(used / 1024)}KB / ${Math.round(total / 1024)}KB)`;
+      pctText.textContent = `${Math.round(used / 1024)} of ${Math.round(total / 1024)} KB`;
     }
-    bar.title = `Sync storage: ${pct}% used (${Math.round(used / 1024)}KB / ${Math.round(total / 1024)}KB)`;
 
     // Set module-level flag; renderStatus() will include it on the NEXT render cycle
     const wasWarning = syncQuotaWarning;
@@ -1995,7 +1998,7 @@ function applyDevMode() {
 
 function bindEvents() {
   // ── Dev Mode: secret 5-tap gesture on the title ─────────────────────────
-  // Click the "Claude Chats" h1 five times to toggle developer mode.
+  // Click the "Claude Chat Sync" h1 five times to toggle developer mode.
   // Invisible and meaningless to regular users.
   let _devTapCount = 0;
   let _devTapTimer = null;
@@ -2012,7 +2015,7 @@ function bindEvents() {
           window.cctDevToggle().then((next) => {
             window.CCT_DEV_MODE = next;
             applyDevMode();
-            const msg = next ? "🛠 Developer Mode ENABLED" : "✅ Developer Mode DISABLED";
+            const msg = next ? "Developer mode on" : "Developer mode off";
             // Use a brief visual toast rather than alert() to avoid blocking.
             const toast = document.createElement("div");
             toast.textContent = msg;
@@ -2057,7 +2060,7 @@ function bindEvents() {
         acctContainer.classList.add("open");
         filterMenu.style.display = "";
         triggerBtn.setAttribute("aria-expanded", "true");
-        const activeOption = filterMenu.querySelector('[aria-selected="true"]') || filterMenu.firstElementChild;
+        const activeOption = filterMenu.querySelector('[aria-current="true"]') || filterMenu.querySelector("button");
         if (activeOption && typeof activeOption.focus === "function") {
           activeOption.focus();
         }
@@ -2071,7 +2074,21 @@ function bindEvents() {
         filterMenu.style.display = "none";
         triggerBtn.setAttribute("aria-expanded", "false");
         triggerBtn.focus();
+      } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        const rows = [...filterMenu.children];
+        const at = rows.indexOf(document.activeElement.closest("li"));
+        const next = rows[at + (e.key === "ArrowDown" ? 1 : -1)];
+        if (next) next.querySelector("button").focus();
       }
+    });
+
+    // Tabbing past the end closes the menu instead of leaving it open over the list.
+    filterMenu.addEventListener("focusout", (e) => {
+      if (!e.relatedTarget || acctContainer.contains(e.relatedTarget)) return;
+      acctContainer.classList.remove("open");
+      filterMenu.style.display = "none";
+      triggerBtn.setAttribute("aria-expanded", "false");
     });
 
     // Close menu when clicking outside
@@ -2103,33 +2120,32 @@ function bindEvents() {
   const deleteConfirmActions = document.getElementById("deleteConfirmActions");
   const confirmDeleteBtn = document.getElementById("confirmDeleteBtn");
   const cancelDeleteBtn = document.getElementById("cancelDeleteBtn");
-  let deleteTimeout = null;
+  const accountActionsRow = document.getElementById("accountActionsRow");
+
+  const settingsAccountSelect = document.getElementById("settingsAccountSelect");
+  if (settingsAccountSelect) {
+    settingsAccountSelect.addEventListener("change", () => {
+      state.settingsAccountId = settingsAccountSelect.value;
+      renderAccountSettings();
+    });
+  }
 
   function resetDeleteState() {
-    const renameBtn = document.getElementById("renameAccountBtn");
-    const quickSyncBtn = document.getElementById("quickSyncAccountBtn");
-    if (renameBtn) renameBtn.style.display = "";
-    if (quickSyncBtn) quickSyncBtn.style.display = "";
-    if (startDeleteBtn) startDeleteBtn.style.display = "";
+    if (accountActionsRow) accountActionsRow.style.display = "";
     if (deleteConfirmActions) deleteConfirmActions.style.display = "none";
-    if (deleteTimeout) {
-      clearTimeout(deleteTimeout);
-      deleteTimeout = null;
-    }
   }
 
   if (startDeleteBtn) {
     startDeleteBtn.addEventListener("click", (e) => {
       e.stopPropagation();
-      const renameBtn = document.getElementById("renameAccountBtn");
-      const quickSyncBtn = document.getElementById("quickSyncAccountBtn");
-      if (renameBtn) renameBtn.style.display = "none";
-      if (quickSyncBtn) quickSyncBtn.style.display = "none";
-      startDeleteBtn.style.display = "none";
-      deleteConfirmActions.style.display = "flex";
-      deleteTimeout = setTimeout(() => {
-        resetDeleteState();
-      }, 3000);
+      const account = accountForSettings();
+      if (!account) return;
+      const count = Object.values(state.chats || {}).filter((c) => c.accountId === account.accountId).length;
+      document.getElementById("deleteConfirmText").textContent =
+        `Remove ${shortAccountName(account)}? This deletes its ${plural(count, "chat")}, saved login and search data from this extension. Nothing changes on claude.ai.`;
+      accountActionsRow.style.display = "none";
+      deleteConfirmActions.style.display = "";
+      cancelDeleteBtn.focus();
     });
   }
 
@@ -2137,15 +2153,15 @@ function bindEvents() {
     cancelDeleteBtn.addEventListener("click", (e) => {
       e.stopPropagation();
       resetDeleteState();
+      startDeleteBtn.focus();
     });
   }
 
   if (confirmDeleteBtn) {
     confirmDeleteBtn.addEventListener("click", async (e) => {
       e.stopPropagation();
+      const account = accountForSettings();
       resetDeleteState();
-
-      const account = selectedAccountForActions();
       if (!account) return;
 
       const accountChats = Object.values(state.chats || {}).filter(
@@ -2208,7 +2224,7 @@ function bindEvents() {
         };
         await storageSet({ syncStatus: state.syncStatus });
         alert(
-          "Delete completed locally. Cross-profile deletion will not be guaranteed until sync succeeds.",
+          "Removed here, but the change couldn't be synced, so your other Chrome profiles may still show this account.",
         );
       }
 
@@ -2228,6 +2244,8 @@ function bindEvents() {
       if (state.activeAccountId === account.accountId) {
         state.activeAccountId = "all";
       }
+
+      state.settingsAccountId = "";
 
       state.accounts = accounts;
       state.chats = chats;
@@ -2255,6 +2273,7 @@ function bindEvents() {
       }
 
       render();
+      (Object.keys(state.accounts).length > 0 ? settingsAccountSelect : tabs.accounts).focus();
     });
   }
 
@@ -2263,8 +2282,6 @@ function bindEvents() {
   function showInlineEdit(currentValue, onConfirm) {
     const panel = document.getElementById("inlineEditPanel");
     const input = document.getElementById("inlineEditInput");
-    const icons = document.getElementById("accountIcons");
-    const metaInfo = document.querySelector(".account-meta-info");
 
     if (!panel || !input) {
       // safety fallback to prompt() if DOM not ready
@@ -2273,8 +2290,7 @@ function bindEvents() {
       return;
     }
     input.value = currentValue || "";
-    if (icons) icons.style.display = "none";
-    if (metaInfo) metaInfo.style.display = "none";
+    if (accountActionsRow) accountActionsRow.style.display = "none";
     panel.style.display = "flex";
     input.focus();
     input.select();
@@ -2284,8 +2300,7 @@ function bindEvents() {
       if (finished) return;
       finished = true;
       panel.style.display = "none";
-      if (icons) icons.style.display = "";
-      if (metaInfo) metaInfo.style.display = "";
+      if (accountActionsRow) accountActionsRow.style.display = "";
     };
 
     input.onblur = () => {
@@ -2298,9 +2313,11 @@ function bindEvents() {
       if (e.key === "Enter") {
         const val = input.value.trim();
         cleanup();
+        renameAccountBtn.focus();
         if (val && val !== currentValue) onConfirm(val);
       } else if (e.key === "Escape") {
         cleanup();
+        renameAccountBtn.focus();
       }
     };
   }
@@ -2309,7 +2326,7 @@ function bindEvents() {
   const renameAccountBtn = document.getElementById("renameAccountBtn");
   if (renameAccountBtn) {
     renameAccountBtn.addEventListener("click", () => {
-      const account = selectedAccountForActions();
+      const account = accountForSettings();
       if (!account) return;
       showInlineEdit(shortAccountName(account), async (nextName) => {
         state.accounts[account.accountId] = {
@@ -2323,59 +2340,6 @@ function bindEvents() {
     });
   }
 
-  const quickSyncAccountBtn = document.getElementById("quickSyncAccountBtn");
-  if (quickSyncAccountBtn) {
-    quickSyncAccountBtn.addEventListener("click", async (e) => {
-      e.stopPropagation();
-      const account = selectedAccountForActions();
-      if (!account) return;
-
-      const span = quickSyncAccountBtn.querySelector("span");
-      const origText = span ? span.textContent : "Sync";
-      if (span) span.textContent = "...";
-      quickSyncAccountBtn.disabled = true;
-
-      try {
-        const res = await chrome.runtime.sendMessage({
-          type: "VAULT_SYNC_ACCOUNT",
-          targetAccountId: account.accountId,
-        });
-        if (res && res.ok) {
-          if (span) span.textContent = `✓ ${res.syncedCount || 0}`;
-          await reloadData();
-          setTimeout(() => {
-            if (span) span.textContent = origText;
-            quickSyncAccountBtn.disabled = false;
-          }, 2000);
-        } else if (res && res.expired) {
-          if (span) span.textContent = "Expired";
-          alert("Session expired for this account. Please switch to this account to log in again.");
-          await reloadData();
-          render();
-          quickSyncAccountBtn.disabled = false;
-        } else if (res && res.needsLogin) {
-          if (span) span.textContent = "Login";
-          alert("This account has not been opened in this browser yet. Switch to it once to enable background sync.");
-          quickSyncAccountBtn.disabled = false;
-        } else {
-          if (span) span.textContent = "Err";
-          alert(res?.error || "Sync failed.");
-          quickSyncAccountBtn.disabled = false;
-        }
-      } catch (err) {
-        if (span) span.textContent = "Err";
-        quickSyncAccountBtn.disabled = false;
-      }
-    });
-  }
-
-  const closePopupBtn = document.getElementById("closePopupBtn");
-  if (closePopupBtn) {
-    closePopupBtn.addEventListener("click", () => {
-      window.close();
-    });
-  }
-
   const startClearBtn = document.getElementById("startClearBtn");
   const clearConfirmModal = document.getElementById("clearConfirmModal");
   const cancelClearBtn = document.getElementById("cancelClearBtn");
@@ -2384,11 +2348,11 @@ function bindEvents() {
   if (startClearBtn && clearConfirmModal && cancelClearBtn) {
     startClearBtn.addEventListener("click", (e) => {
       e.stopPropagation();
-      clearConfirmModal.style.display = "grid";
+      clearConfirmModal.showModal(); // traps focus, and returns it to this button on close
     });
     cancelClearBtn.addEventListener("click", (e) => {
       e.stopPropagation();
-      clearConfirmModal.style.display = "none";
+      clearConfirmModal.close();
     });
   }
 
@@ -2396,7 +2360,7 @@ function bindEvents() {
   if (confirmClearBtn && clearConfirmModal) {
     confirmClearBtn.addEventListener("click", async (e) => {
       e.stopPropagation();
-      clearConfirmModal.style.display = "none";
+      clearConfirmModal.close();
 
       // Stop any running scan first, so it can't add index keys after they are listed here.
       await chrome.storage.local.remove(["indexingQueue"]);
@@ -2424,7 +2388,7 @@ function bindEvents() {
         ],
       });
       if (!cleared || !cleared.ok) {
-        alert(`Could not clear tracked data: ${(cleared && cleared.error) || "no response"}`);
+        alert(`Couldn't clear tracked data: ${(cleared && cleared.error) || "no response"}`);
         return;
       }
 
@@ -2439,6 +2403,7 @@ function bindEvents() {
       state.syncStatus = null;
       state.deletedAccountIds = [];
       state.starredChatIds = new Set();
+      state.settingsAccountId = "";
       render();
     });
   }
@@ -2476,6 +2441,27 @@ function bindEvents() {
     });
   }
 
+  // Settings tabs: arrow keys move between them, as in any tab list.
+  const tabs = { search: document.getElementById("tabSearch"), accounts: document.getElementById("tabAccounts") };
+  function selectTab(selected) {
+    for (const tab of Object.values(tabs)) {
+      const isSelected = tab === selected;
+      tab.setAttribute("aria-selected", String(isSelected));
+      tab.tabIndex = isSelected ? 0 : -1;
+      document.getElementById(tab.getAttribute("aria-controls")).hidden = !isSelected;
+    }
+  }
+  for (const tab of Object.values(tabs)) {
+    tab.addEventListener("click", () => selectTab(tab));
+    tab.addEventListener("keydown", (e) => {
+      if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+      e.preventDefault();
+      const other = tab === tabs.search ? tabs.accounts : tabs.search;
+      selectTab(other);
+      other.focus();
+    });
+  }
+
   const semanticCollapseBtn = document.getElementById("semanticCollapseBtn");
   if (semanticCollapseBtn) {
     semanticCollapseBtn.addEventListener("click", () => {
@@ -2484,30 +2470,34 @@ function bindEvents() {
       if (gearBtn) {
         gearBtn.setAttribute("aria-expanded", "false");
         gearBtn.classList.remove("active");
+        gearBtn.focus();
       }
     });
   }
 
+  function showSearchModeHint() {
+    document.getElementById("searchModeHint").textContent = {
+      text: "Matches the words you type. Works offline.",
+      semantic: "Finds chats about the same thing in different words. Needs a Gemini API key.",
+      hybrid: "Matches your words, and with a Gemini API key also finds chats about the same thing.",
+    }[state.searchMode || "hybrid"];
+  }
+
   /** Sync the drawer UI elements to match current state.semanticSettings */
   function _syncSemanticDrawerState() {
-    const badge = document.getElementById("semanticBadge");
     const searchMode = state.searchMode || "hybrid";
 
     const radio = document.querySelector(`input[name="searchMode"][value="${searchMode}"]`);
     if (radio) radio.checked = true;
 
-    if (badge) {
-      const isEnabled = (searchMode !== "text");
-      badge.style.display = isEnabled ? "" : "none";
-      badge.textContent = searchMode === "semantic" ? "⚡ Semantic" : "⚡ Hybrid";
-    }
+    showSearchModeHint();
 
     // ── API Key Config Section display ──
     // Key lives exclusively in chrome.storage.local — no compiled default.
     // Show collapsed status row if a key is already saved, otherwise show input form.
     const apiSection = document.getElementById("apiKeyConfigSection");
     if (apiSection) {
-      apiSection.style.display = "flex";
+      apiSection.style.display = "";
       const activeRow = document.getElementById("apiKeyActiveRow");
       const inputForm = document.getElementById("apiKeyInputForm");
       const apiKeyInput = document.getElementById("apiKeyInput");
@@ -2544,12 +2534,7 @@ function bindEvents() {
         semanticSettings: state.semanticSettings,
       });
 
-      // Update badge
-      const badge = document.getElementById("semanticBadge");
-      if (badge) {
-        badge.style.display = enabled ? "" : "none";
-        badge.textContent = mode === "semantic" ? "⚡ Semantic" : "⚡ Hybrid";
-      }
+      showSearchModeHint();
 
       // Trigger scanning if we just enabled it and have an active account
       if (e.isTrusted && enabled && apiKey) {
@@ -2577,14 +2562,14 @@ function bindEvents() {
 
       if (!enteredKey) {
         if (status) {
-          status.textContent = "Please enter a key";
+          status.textContent = "Paste a key first.";
           status.style.color = "var(--danger)";
         }
         return;
       }
 
       if (status) {
-        status.textContent = "Validating...";
+        status.textContent = "Checking the key…";
         status.style.color = "var(--muted)";
       }
 
@@ -2600,7 +2585,7 @@ function bindEvents() {
           renderChats(); // a search waiting for a key can run semantically now
 
           if (status) {
-            status.textContent = "✓ Active";
+            status.textContent = "Key saved.";
             status.style.color = "var(--green)";
           }
 
@@ -2619,7 +2604,12 @@ function bindEvents() {
         } catch (err) {
           console.warn("Gemini API key validation failed:", err);
           if (status) {
-            status.textContent = "✗ Invalid key";
+            const reason = String(err);
+            status.textContent = reason.includes("INVALID_KEY")
+              ? "Gemini didn't accept this key. Check that you copied all of it."
+              : reason.includes("RATE_LIMITED")
+                ? "Gemini is limiting requests for this key. Try again in a minute."
+                : "Couldn't reach Gemini. Check your connection and try again.";
             status.style.color = "var(--danger)";
           }
         }
@@ -2638,6 +2628,7 @@ function bindEvents() {
       if (activeRow) activeRow.style.display = "none";
       if (inputForm) inputForm.style.display = "flex";
       if (status) status.textContent = "";
+      document.getElementById("apiKeyInput").focus();
     });
   }
 

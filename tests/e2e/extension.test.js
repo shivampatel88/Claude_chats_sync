@@ -845,11 +845,11 @@ async function run() {
       contentDelayMs = SLOW_CONTENT_DELAY_MS;
       const startedAt = Date.now();
       await selectAccount(accA);
-      await clickIndexButton("Turn On");
+      await clickIndexButton("Turn on");
       const fetches = () => log.filter((r) => r.at >= startedAt && /\/chat_conversations\/[^/]+$/.test(r.path || "")).length;
       await waitFor("the second chat's fetch", async () => fetches() === 2, 30000);
       const before = await indexedKeys();
-      await clickIndexButton("Turn Off");
+      await clickIndexButton("Turn off");
       await sleep(SLOW_CONTENT_DELAY_MS + INDEX_DELAY_MS + 2000); // the fetch settles and the next step would start
       const queue = await local("indexingQueue");
       const after = await indexedKeys();
@@ -917,7 +917,7 @@ async function run() {
       await openClaudeTab();
       await openPopup();
       await selectAccount(accA);
-      await clickIndexButton("Turn On"); // starts the same scan as "Scan Chats"
+      await clickIndexButton("Turn on"); // starts the same scan as "Scan chats"
       await waitFor("the scan to finish", async () => ((await local("indexingQueue")) || {}).status === "complete", 40000);
       const scanned = await indexedKeys();
       const tracked = ((await local("chats")) || {})[extraSid];
@@ -943,7 +943,7 @@ async function run() {
       const view = () => popupCdp.evaluate(`({ mode: state.searchMode, key: (state.semanticSettings || {}).apiKey || null, rows: [...document.querySelectorAll("#chatList .chat-item")].map((el) => el.textContent), list: document.getElementById("chatList").textContent, summary: document.getElementById("searchSummary").textContent })`);
       await sleep(3000); // debounce, plus time for a search that will finish
       const shown = await view();
-      return [[shown.mode === "semantic" && !shown.key && shown.rows.some((row) => row.includes(title)) && !/Searching semantically/.test(shown.list + shown.summary), JSON.stringify(shown)]];
+      return [[shown.mode === "semantic" && !shown.key && shown.rows.some((row) => row.includes(title)) && !/Searching by meaning/.test(shown.list + shown.summary), JSON.stringify(shown)]];
     });
 
     check("the test profile stayed signed out of any browser account", !profileIsPersonal(tmp), "Edge signed it in; see the sign-in flags in run()");

@@ -9,9 +9,9 @@
 A Chrome extension for people who use more than one [Claude.ai](https://claude.ai) account (such as personal and work). It keeps track of your chats from every account, searches them in one place, and switches the browser to the right account when you open a chat.
 
 <p align="center">
-  <img src="assets/image.png" width="360" alt="Chat list across accounts" />
+  <img src="assets/popup-dark.png" width="360" alt="Chats from three accounts in one list, each labelled with its account" />
   &nbsp;&nbsp;
-  <img src="assets/image-1.png" width="360" alt="Search settings" />
+  <img src="assets/popup-search.png" width="360" alt="Search results with the matching message text highlighted" />
 </p>
 
 > **Unofficial personal project, not affiliated with Anthropic.** It is for finding chats across accounts you own, not for sharing accounts or getting around usage limits. See [Limitations](#limitations) before using it.
@@ -81,8 +81,9 @@ Chrome Extension Manifest V3 · vanilla JavaScript, with the search modules in s
 
 **Using it:**
 - **Your chats** appear as you use each account.
-- **To add another account,** sign into it on claude.ai once. After that, use **Switch** or open any of its chats.
-- **For semantic search,** open settings (⚙), choose **Semantic** or **Hybrid**, add a Gemini API key, and click **Scan Chats**.
+- **To add another account,** sign into it on claude.ai once. After that, open any of its chats, or use **Switch** in settings (⚙) under **Accounts**.
+- **To search inside messages,** open settings (⚙) and turn on scanning under **Search**.
+- **For semantic search,** choose **Meaning** or **Both** there and add a Gemini API key.
 
 ## Development
 
@@ -95,6 +96,7 @@ npm run lint       # ESLint
 npm run typecheck  # tsc --strict over src/
 npm test           # unit tests
 npm run test:e2e   # end-to-end suite (needs Microsoft Edge and openssl)
+npm run screenshots  # re-render the README images from the real popup, with invented chats
 ```
 
 <details>
