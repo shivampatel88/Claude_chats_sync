@@ -73,32 +73,12 @@ function commitLocalChange({ accounts, chats, deletedChatIds, set } = {}) {
 
 let syncInProgress = false;
 const syncQueue = [];
-const VAULT_RECOVERY_KEY = "vaultSwapRecoveryJournal";
+let vaultSwapMutex = Promise.resolve();
 
-// Fail-safe startup recovery for journals written by versions ≤6.4 (which swapped the
-// cookie jar during vault sync): if the SW crashed mid-swap, restore original cookies.
-async function recoverInterruptedVaultSwap() {
-  if (!self.CctVault) return;
-  try {
-    const data = await chrome.storage.local.get([VAULT_RECOVERY_KEY]);
-    const journal = data[VAULT_RECOVERY_KEY];
-    if (journal && Array.isArray(journal.activeCookies)) {
-      bgWarn("⚠️ Recovering interrupted vault cookie swap for:", journal.activeAccountId);
-      await self.CctVault.clearClaudeCookies();
-      if (journal.activeCookies.length > 0) {
-        await self.CctVault.injectCookies(journal.activeCookies);
-      }
-      if (journal.activeAccountId) {
-        await chrome.storage.local.set({ currentAccountId: journal.activeAccountId });
-      }
-      await chrome.storage.local.remove([VAULT_RECOVERY_KEY]);
-    }
-  } catch (err) {
-    bgWarn("⚠️ Failed to recover interrupted vault swap:", err);
-  }
-}
-// Seed the mutex with the startup recovery promise so all vault operations wait for recovery.
-let vaultSwapMutex = recoverInterruptedVaultSwap();
+// Versions up to 6.4 left cookies here to restore after an interrupted account sync. Scripts
+// on claude.ai can write to local storage, so never act on it: it could log the browser into
+// someone else's session.
+chrome.storage.local.remove(["vaultSwapRecoveryJournal"]).catch(() => {});
 
 function withVaultLock(fn) {
   const next = vaultSwapMutex.then(fn, fn);
@@ -279,19 +259,27 @@ async function isSessionRejected(cookies) {
   }
 }
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-  // Validate sender
-  if (_sender && _sender.id && _sender.id !== chrome.runtime.id) {
-    sendResponse({ ok: false, error: "Unauthorized sender" });
+// What the extension's scripts inside web pages may ask for. Everything else (switching
+// accounts, syncing another account, clearing data) is for the extension's own pages only,
+// so a compromised claude.ai tab can't use the other saved logins.
+const CONTENT_SCRIPT_MESSAGES = {
+  "https://claude.ai": new Set([
+    "COMMIT_LOCAL", "SYNC_DATA", "RESURRECT_ACCOUNT", "VAULT_CAPTURE_SESSION", "CLEAR_LOGIN_HINT", "GENERATE_EMBEDDING",
+  ]),
+  "https://accounts.google.com": new Set(["CLEAR_LOGIN_HINT"]),
+};
+
+function isAllowedSender(message, sender) {
+  if (!sender || sender.id !== chrome.runtime.id || !sender.url) return false;
+  if (sender.url.startsWith(chrome.runtime.getURL(""))) return true;
+  const allowed = CONTENT_SCRIPT_MESSAGES[new URL(sender.url).origin];
+  return Boolean(allowed && allowed.has(message.type));
+}
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (!isAllowedSender(message, sender)) {
+    sendResponse({ ok: false, error: "Not allowed from this page" });
     return false;
-  }
-  // Restrict privileged messages if originating from accounts.google.com
-  const senderUrl = _sender?.url || _sender?.tab?.url || "";
-  if (senderUrl.startsWith("https://accounts.google.com")) {
-    if (message.type !== "CLEAR_LOGIN_HINT") {
-      sendResponse({ ok: false, error: "Forbidden message from this origin" });
-      return false;
-    }
   }
   // COMMIT_LOCAL: apply a writer's per-record changes to local accounts/chats
   if (message.type === "COMMIT_LOCAL") {

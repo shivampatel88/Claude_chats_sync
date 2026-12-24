@@ -90,7 +90,7 @@ function loadWorker({ jar = [], vault = {}, local = {}, fetch }) {
   const event = { addListener() {} };
   const chrome = {
     cookies,
-    runtime: { id: "ext", onMessage: { addListener: (fn) => (listener = fn) } },
+    runtime: { id: "ext", getURL: (file) => `chrome-extension://ext/${file}`, onMessage: { addListener: (fn) => (listener = fn) } },
     storage: {
       // Seeded as a pre-IndexedDB vault, which the vault moves over on first read.
       local: storageArea({ ...local, sessionVault: vault }),
@@ -116,7 +116,7 @@ function loadWorker({ jar = [], vault = {}, local = {}, fetch }) {
       requests.push({ url, cookie: rule?.action.requestHeaders[0].value, session: cookies.session() });
       return fetch(url);
     },
-    setTimeout, clearTimeout, AbortController, TextEncoder,
+    setTimeout, clearTimeout, AbortController, TextEncoder, URL,
   });
   context.self = context;
   context.importScripts = (file) =>
@@ -128,7 +128,8 @@ function loadWorker({ jar = [], vault = {}, local = {}, fetch }) {
     local: chrome.storage.local.data,
     sync: chrome.storage.sync,
     vault: context.CctVault,
-    send: (message) => new Promise((resolve) => listener(message, { id: "ext" }, (res) => resolve(plain(res)))),
+    send: (message, url = "chrome-extension://ext/popup/popup.html", id = "ext") =>
+      new Promise((resolve) => listener(message, { id, url }, (res) => resolve(plain(res)))),
   };
 }
 
@@ -228,6 +229,44 @@ test("a fresh login makes an expired session usable again", async () => {
   assert.equal(await worker.vault.hasSavedSession("acc_b"), true);
   assert.equal((await restore(worker)).ok, true);
   assert.equal(worker.cookies.session(), "key-b2");
+});
+
+const REFUSED = { ok: false, error: "Not allowed from this page" };
+
+test("scripts on web pages can't switch accounts, sync another account or clear data", async () => {
+  const worker = switchable();
+  const before = worker.cookies.all();
+  for (const url of ["https://claude.ai/chat/1", "https://accounts.google.com/o/oauth2/auth", "https://evil.example/", undefined]) {
+    for (const message of [
+      { type: "VAULT_RESTORE_SESSION", accountId: "acc_b" },
+      { type: "VAULT_SYNC_ACCOUNT", targetAccountId: "acc_b" },
+      { type: "CLEAR_TRACKED_DATA", localKeys: ["currentAccountId"] },
+      { type: "SET_LOGIN_HINT", email: "x@example.com" },
+      { type: "SOMETHING_NEW" },
+    ]) {
+      assert.deepEqual(await worker.send(message, url === undefined ? null : url), REFUSED, `${message.type} from ${url}`);
+    }
+  }
+  assert.deepEqual(await worker.send({ type: "VAULT_RESTORE_SESSION", accountId: "acc_b" }, "chrome-extension://other/x.html", "other"), REFUSED);
+  await assertStillOnA(worker, before);
+  assert.equal(worker.requests.length, 0);
+});
+
+test("the claude.ai script can still do its own work", async () => {
+  const worker = switchable();
+  const tab = "https://claude.ai/chat/1";
+  assert.equal((await worker.send({ type: "COMMIT_LOCAL", change: { set: { x: 1 } } }, tab)).ok, true);
+  assert.equal((await worker.send({ type: "VAULT_CAPTURE_SESSION", accountId: "acc_a", orgId: "org-a" }, tab)).ok, true);
+});
+
+test("a recovery journal planted in local storage is discarded, not acted on", async () => {
+  const worker = switchable({
+    local: { currentAccountId: "acc_a", vaultSwapRecoveryJournal: { activeAccountId: "acc_evil", activeCookies: [cookie("sessionKey", "key-evil")] } },
+  });
+  const before = worker.cookies.all();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await assertStillOnA(worker, before);
+  assert.equal("vaultSwapRecoveryJournal" in worker.local, false);
 });
 
 // A vault sync of B that is waiting for the server; answer() lets it finish.

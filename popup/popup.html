@@ -128,7 +128,10 @@
 
           <div id="apiKeyActiveRow" class="setting-row" style="display: none;">
             <span>Key saved in this browser</span>
-            <button id="editApiKeyBtn" class="btn" type="button">Change key</button>
+            <div class="btn-group">
+              <button id="editApiKeyBtn" class="btn" type="button">Change key</button>
+              <button id="removeApiKeyBtn" class="btn btn-danger" type="button">Remove key</button>
+            </div>
           </div>
 
           <div id="apiKeyInputForm" class="api-key-form">
@@ -212,7 +215,7 @@
     <h2 id="clearConfirmTitle" class="modal-title">Clear tracked data?</h2>
     <div id="clearConfirmBody" class="modal-body">
       <p>This deletes your tracked chats and accounts, stars, saved logins and message search data. It also clears the copy in Chrome Sync. You can't undo it.</p>
-      <p>Your Gemini API key is kept, and nothing changes on claude.ai.</p>
+      <p>Your Gemini API key is kept (remove it in the Search tab), and nothing changes on claude.ai.</p>
     </div>
     <div class="btn-group modal-actions">
       <button id="cancelClearBtn" class="btn" type="button">Cancel</button>

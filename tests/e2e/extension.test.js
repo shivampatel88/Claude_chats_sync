@@ -946,6 +946,47 @@ async function run() {
       return [[shown.mode === "semantic" && !shown.key && shown.rows.some((row) => row.includes(title)) && !/Searching by meaning/.test(shown.list + shown.summary), JSON.stringify(shown)]];
     });
 
+    // ── Removing the Gemini key from the popup ──
+    await scenario(["the Gemini key can be removed from settings"], async () => {
+      await swCdp.evaluate(`chrome.storage.local.set({ semanticSettings: { enabled: true, apiKey: "${API_KEY}" } })`);
+      await popupCdp.evaluate(`reloadData().then(() => { document.getElementById("removeApiKeyBtn").click(); return true; })`);
+      const gone = await waitFor("the key to be removed", () => swCdp.evaluate(`chrome.storage.local.get("semanticSettings").then((d) => !d.semanticSettings)`), 5000).catch(() => false);
+      const shown = await popupCdp.evaluate(`({ saved: state.semanticSettings, input: document.getElementById("apiKeyInput").value })`);
+      return [[gone && !shown.saved && shown.input === "", `gone=${gone} ${JSON.stringify(shown)}`]];
+    });
+
+    // ── A script on claude.ai can't use the saved logins ──
+    await scenario(["a claude.ai script can't switch accounts", "a claude.ai script can't clear the tracked data"], async () => {
+      const jar = await jarSession();
+      const other = jar === ACCOUNTS.A.session ? accB : accA;
+      const script = await tabCdps[0].contentScriptContext();
+      const ask = (message) => tabCdps[0].evaluate(`chrome.runtime.sendMessage(${JSON.stringify(message)})`, script);
+      const refused = (response) => response && response.ok === false && response.error === "Not allowed from this page";
+      const switched = await ask({ type: "VAULT_RESTORE_SESSION", accountId: other });
+      const cleared = await ask({ type: "CLEAR_TRACKED_DATA", localKeys: ["accounts", "chats"] });
+      const chats = await swCdp.evaluate(`chrome.storage.local.get("chats").then((d) => Object.keys(d.chats || {}).length)`);
+      return [
+        [script && refused(switched) && (await jarSession()) === jar, JSON.stringify(switched)],
+        [script && refused(cleared) && chats > 0, `${JSON.stringify(cleared)} chats=${chats}`],
+      ];
+    });
+
+    // ── Removing the account the browser is signed in to ──
+    await scenario(["removing the signed-in account doesn't mark another one as signed in"], async () => {
+      const outcome = await popupCdp.evaluate(`(async () => {
+        await reloadData();
+        const removed = state.currentAccountId;
+        state.settingsAccountId = removed;
+        document.getElementById("startDeleteBtn").click();
+        document.getElementById("confirmDeleteBtn").click();
+        const end = Date.now() + 8000;
+        while (state.accounts[removed] && Date.now() < end) await new Promise((r) => setTimeout(r, 100));
+        const { currentAccountId } = await chrome.storage.local.get("currentAccountId");
+        return { removed, gone: !state.accounts[removed], currentAccountId, inPopup: state.currentAccountId };
+      })()`);
+      return [[outcome.removed && outcome.gone && outcome.currentAccountId === outcome.removed && outcome.inPopup === outcome.removed, JSON.stringify(outcome)]];
+    });
+
     check("the test profile stayed signed out of any browser account", !profileIsPersonal(tmp), "Edge signed it in; see the sign-in flags in run()");
 
     [browserCdp, swCdp, popupCdp, ...tabCdps].forEach((c) => c.close());

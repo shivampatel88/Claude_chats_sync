@@ -169,6 +169,10 @@
       };
       await this.saveState(state);
     }
+    forgetApiKey() {
+      this.semanticApiKey = null;
+      this.semanticEnabled = false;
+    }
     resume() {
       if (this.isProcessing) return;
       navigator.locks.request("cct-indexing-queue", () => this._resumeAsync()).catch((err) => cctWarn("resume error:", err));
@@ -496,6 +500,8 @@
   window.__cctInternal.indexAccount = indexAccount;
   const removedRunIds = /* @__PURE__ */ new Set();
   chrome.storage.onChanged.addListener((changes, areaName) => {
+    const settings = areaName === "local" && changes.semanticSettings;
+    if (settings && !settings.newValue?.apiKey) queue.forgetApiKey();
     const change = areaName === "local" && changes.indexingQueue;
     if (!change) return;
     const oldRunId = change.oldValue?.runId;

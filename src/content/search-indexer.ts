@@ -295,6 +295,11 @@ export class IndexingQueue {
     await this.saveState(state);
   }
 
+  forgetApiKey(): void {
+    this.semanticApiKey = null;
+    this.semanticEnabled = false;
+  }
+
   resume(): void {
     if (this.isProcessing) return;
     // Async check then schedule — fire-and-forget intentionally
@@ -721,6 +726,10 @@ window.__cctInternal.indexAccount = indexAccount;
 // discard one that reappears.
 const removedRunIds = new Set<string>();
 chrome.storage.onChanged.addListener((changes, areaName) => {
+  // The key was removed in the popup: a scan already running must stop using it.
+  const settings = areaName === 'local' && changes.semanticSettings;
+  if (settings && !(settings.newValue as { apiKey?: string } | undefined)?.apiKey) queue.forgetApiKey();
+
   const change = areaName === 'local' && changes.indexingQueue;
   if (!change) return;
   const oldRunId = (change.oldValue as QueueState | undefined)?.runId;

@@ -246,6 +246,25 @@ test("Turn Off during an embedding request stops the scan and leaves nothing beh
   assertStopped(tab);
 });
 
+test("removing the Gemini key mid-scan stops embeddings but not the scan", async () => {
+  const gate = deferred();
+  const tab = await openTab({
+    local: { semanticSettings: { enabled: true, apiKey: "key" } },
+    server: { beforeContent: () => gate.promise },
+  });
+  let requested = 0;
+  tab.window.generateEmbedding = async () => { requested++; return [1]; };
+  await tab.queue.start(ACC_A, ORG_A, ["c1"], {}, "key");
+  await settle();
+  await tab.runTimers(0);
+  await tab.storage.remove(["semanticSettings"]);
+  await settle();
+  gate.resolve();
+  await settle();
+  assert.equal(requested, 0);
+  assert.deepEqual(tab.texts(), [`${ACC_A}:c1`]);
+});
+
 test("Turn Off during the 403 organization check stops the scan", async () => {
   const gate = deferred();
   const tab = await openTab({ server: { contentStatus: 403 } });

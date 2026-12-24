@@ -619,8 +619,8 @@ async function updateVaultStatusUI(account) {
     switchBtn.textContent = hasSaved ? "Switch" : "Log in";
     switchBtn.onclick = async () => {
       if (hasSaved) {
-        if (state.currentAccountId) {
-          const curAcct = state.accounts[state.currentAccountId] || {};
+        if (state.accounts[state.currentAccountId]) {
+          const curAcct = state.accounts[state.currentAccountId];
           const curOrgId = state.vaultMeta?.[state.currentAccountId]?.orgId || null;
           await captureSessionViaSw(state.currentAccountId, curAcct.email, curOrgId);
         }
@@ -641,9 +641,9 @@ async function updateVaultStatusUI(account) {
 
       // Standard OAuth login flow fallback
       const prevAccount = state.accounts[state.currentAccountId] || {};
-      if (state.accounts[state.currentAccountId] && !confirm(
+      if (state.currentAccountId && !confirm(
         `Log in to ${shortAccountName(account)}?\n\n` +
-        `This signs you out of ${shortAccountName(prevAccount)} here first, including in other open Claude tabs.`,
+        `This signs you out of ${prevAccount.accountId ? shortAccountName(prevAccount) : "the current account"} here first, including in other open Claude tabs.`,
       )) {
         render(); // a failed restore may have marked this login as expired
         return;
@@ -976,8 +976,8 @@ function renderFilters() {
           e.stopPropagation();
           switchBtn.disabled = true;
           try {
-            if (state.currentAccountId) {
-              const curAcct = state.accounts[state.currentAccountId] || {};
+            if (state.accounts[state.currentAccountId]) {
+              const curAcct = state.accounts[state.currentAccountId];
               const curOrgId = state.vaultMeta?.[state.currentAccountId]?.orgId || null;
               await captureSessionViaSw(state.currentAccountId, curAcct.email, curOrgId);
             }
@@ -1139,8 +1139,8 @@ async function openChat(chat) {
     // 1. Instant Account Switch via Session Vault (no confirm dialog, no Google redirect)
     if (window.CctVault && (await window.CctVault.hasSavedSession(chat.accountId))) {
       // Snapshot current session before swapping so we never lose it
-      if (state.currentAccountId) {
-        const curAcct = state.accounts[state.currentAccountId] || {};
+      if (state.accounts[state.currentAccountId]) { // not one that was removed
+        const curAcct = state.accounts[state.currentAccountId];
         const curOrgId = state.vaultMeta?.[state.currentAccountId]?.orgId || null;
         await captureSessionViaSw(state.currentAccountId, curAcct.email, curOrgId);
       }
@@ -1163,7 +1163,7 @@ async function openChat(chat) {
     const currentName = shortAccountName(currentAccount);
     const message =
       `Log in to ${accountName} to open this chat?\n\n` +
-      `This signs you out of ${currentName} here first, including in other open Claude tabs.`;
+      `This signs you out of ${state.accounts[state.currentAccountId] ? currentName : "the current account"} here first, including in other open Claude tabs.`;
     if (!confirm(message)) {
       return;
     }
@@ -2237,10 +2237,8 @@ function bindEvents() {
         delete chats[chat.storageId];
       }
 
-      const nextAccountId = Object.keys(accounts)[0] || "";
-      if (state.currentAccountId === account.accountId) {
-        state.currentAccountId = nextAccountId;
-      }
+      // currentAccountId stays as it is, even for the account just removed: the browser is
+      // still signed in to it, so opening another account's chat must still switch.
       if (state.activeAccountId === account.accountId) {
         state.activeAccountId = "all";
       }
@@ -2252,7 +2250,6 @@ function bindEvents() {
       await commitLocal({
         accounts: { remove: [account.accountId] },
         chats: { remove: accountChats.map((chat) => chat.storageId) },
-        set: { currentAccountId: state.currentAccountId },
       });
       rememberStored(accounts, chats);
 
@@ -2629,6 +2626,20 @@ function bindEvents() {
       if (inputForm) inputForm.style.display = "flex";
       if (status) status.textContent = "";
       document.getElementById("apiKeyInput").focus();
+    });
+  }
+
+  const removeApiKeyBtn = document.getElementById("removeApiKeyBtn");
+  if (removeApiKeyBtn) {
+    removeApiKeyBtn.addEventListener("click", async () => {
+      await chrome.storage.local.remove(["semanticSettings"]);
+      state.semanticSettings = null;
+      _syncSemanticDrawerState(); // back to the empty form
+      const status = document.getElementById("apiKeyValidationStatus");
+      status.textContent = "Key removed from this browser.";
+      status.style.color = "var(--muted)";
+      document.getElementById("apiKeyInput").focus();
+      renderChats();
     });
   }
 
