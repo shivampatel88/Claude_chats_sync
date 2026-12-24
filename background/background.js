@@ -323,18 +323,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   // chats) first, instead of writing them back after local and synced data were cleared.
   if (message.type === "CLEAR_TRACKED_DATA") {
     withVaultLock(async () => {
-      const clearLocal = () => chrome.storage.local.remove(message.localKeys || []);
-      const localCleared = localWriteMutex.then(clearLocal, clearLocal);
-      localWriteMutex = localCleared.catch(() => {});
-      await localCleared;
-      await self.cctMessages.clear();
-
-      const syncCleared = await new Promise((resolve) => {
-        syncQueue.push({ clear: true, resolve });
+      const clearLocal = () => {
+        const remove = () => chrome.storage.local.remove(message.localKeys || []);
+        const localCleared = localWriteMutex.then(remove, remove);
+        localWriteMutex = localCleared.catch(() => {});
+        return localCleared;
+      };
+      const cleared = await new Promise((resolve) => {
+        syncQueue.push({ clear: true, clearLocal, resolve });
         processQueue();
       });
-      if (!syncCleared.ok) throw new Error(syncCleared.error);
+      if (!cleared.ok) throw new Error(cleared.error);
 
+      await self.cctMessages.clear();
       await self.CctVault.clearVault();
       sendResponse({ ok: true });
     }).catch((err) => sendResponse({ ok: false, error: err && err.message ? err.message : String(err) }));
@@ -679,10 +680,17 @@ async function processQueue() {
   bgLog(`🔄 processQueue: processing ${batch.length} item(s)`);
 
   try {
-    // A clear supersedes every write queued before it: that is the data being cleared.
-    const clearAt = batch.map((item) => Boolean(item.clear)).lastIndexOf(true);
-    if (clearAt >= 0) await clearSyncedData();
-    const writes = batch.slice(clearAt + 1);
+    // Synced data goes first: an open popup merges it into local data whenever that changes,
+    // so clearing local data first would let the popup copy the synced chats back.
+    const clears = batch.filter((item) => item.clear);
+    if (clears.length > 0) {
+      await clearSyncedData();
+      for (const item of clears) await item.clearLocal();
+      // Writes queued up to here carry data from before the clear.
+      batch.push(...syncQueue.filter((item) => !item.clear));
+      syncQueue.splice(0, syncQueue.length, ...syncQueue.filter((item) => item.clear));
+    }
+    const writes = clears.length > 0 ? [] : batch;
 
     let prunedCount = 0;
     if (writes.length > 0) {

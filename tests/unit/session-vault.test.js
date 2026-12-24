@@ -100,6 +100,7 @@ function loadWorker({ jar = [], vault = {}, local = {}, fetch }) {
   return {
     cookies, rules, requests,
     local: chrome.storage.local.data,
+    localArea: chrome.storage.local,
     sync: chrome.storage.sync,
     vault: context.CctVault,
     messages: context.cctMessages,
@@ -277,6 +278,32 @@ test("clearing during a running vault sync stays cleared", async () => {
   // Only the account deletion tombstones survive a clear.
   assert.deepEqual(Object.keys(worker.sync.data), ["syncDeletedAccounts"]);
   assert.equal(await worker.vault.getSession("acc_b"), null);
+});
+
+test("an open popup can't restore cleared chats from sync storage", async () => {
+  const { worker, syncing, answer } = await startVaultSync();
+  answer();
+  await syncing;
+  const syncedChats = () => Object.keys(worker.sync.data).filter((key) => key.startsWith("syncChats_"));
+  assert.ok(syncedChats().length > 0);
+
+  // A popup merges synced chats into local ones whenever local data changes, so by the
+  // time the local chats go, the synced ones must be gone already.
+  const remove = worker.localArea.remove;
+  let atLocalClear;
+  let late;
+  worker.localArea.remove = async (keys) => {
+    if ([].concat(keys).includes("chats")) {
+      atLocalClear = syncedChats();
+      // Meanwhile a tab sends what it read before the clear.
+      late = worker.send({ type: "SYNC_DATA", accounts: {}, chats: { "acc_a:old": { storageId: "acc_a:old", chatId: "old", accountId: "acc_a", title: "Old", lastSeen: 1 } } });
+    }
+    return remove(keys);
+  };
+  assert.deepEqual(await clear(worker), { ok: true });
+  assert.deepEqual(atLocalClear, []);
+  assert.equal((await late).ok, true);
+  assert.deepEqual(syncedChats(), []);
 });
 
 test("a clear that fails still answers, and does not block later vault work", async () => {
