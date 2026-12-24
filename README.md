@@ -2,12 +2,11 @@
 
 [![CI](https://github.com/shivampatel88/Claude_chats_sync/actions/workflows/ci.yml/badge.svg)](https://github.com/shivampatel88/Claude_chats_sync/actions/workflows/ci.yml)
 [![Manifest V3](https://img.shields.io/badge/Chrome_Extension-Manifest_V3-4285F4?logo=googlechrome&logoColor=white)](https://developer.chrome.com/docs/extensions/mv3/intro/)
-[![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 
 **One searchable list of every Claude conversation, across all your Claude accounts, with one-click account switching.**
 
-A Chrome extension for people who use more than one [Claude.ai](https://claude.ai) account (personal, work, client). It keeps track of your chats from every account, searches titles and message text in one place, and switches the browser to the right account when you open a chat.
+A Chrome extension for people who use more than one [Claude.ai](https://claude.ai) account (such as personal and work). It keeps track of your chats from every account, searches them in one place, and switches the browser to the right account when you open a chat.
 
 <p align="center">
   <img src="assets/image.png" width="360" alt="Chat list across accounts" />
@@ -15,11 +14,13 @@ A Chrome extension for people who use more than one [Claude.ai](https://claude.a
   <img src="assets/image-1.png" width="360" alt="Search settings" />
 </p>
 
+> **Unofficial personal project, not affiliated with Anthropic.** It is for finding chats across accounts you own, not for sharing accounts or getting around usage limits. See [Limitations](#limitations) before using it.
+
 ---
 
 ## Why
 
-- Claude's sidebar only shows the account you're logged into, and has no search across past chats.
+- Claude's own chat list and search only cover the account you're logged into.
 - Finding an old conversation means remembering which account it was in, logging out, and logging back in.
 - This extension puts every account's chats in one list and handles the switching for you.
 
@@ -28,7 +29,7 @@ A Chrome extension for people who use more than one [Claude.ai](https://claude.a
 - **All accounts in one list.** Chats are picked up as you use claude.ai and grouped by account, with stars and filters.
 - **One-click account switching.** Sessions are saved locally, so opening a chat from another account switches to it without signing in again.
 - **Background sync.** Refresh another account's chat list without leaving the account you're working in.
-- **Search inside messages.** Instant keyword search, plus optional semantic search (find chats by meaning) using your own Gemini API key.
+- **Search beyond titles.** Instant keyword search over titles and the first and last message of each chat, plus optional semantic search (find chats by meaning) using your own Gemini API key.
 - **Syncs across Chrome profiles.** Chat titles follow you to other Chrome profiles signed into the same Google account.
 - **Adaptive glass UI.** The popup takes its colors from the page behind it, in light or dark.
 
@@ -36,8 +37,8 @@ A Chrome extension for people who use more than one [Claude.ai](https://claude.a
 
 ```
  claude.ai tab ──────────────► Service worker ──────────────► chrome.storage.sync
- content script                 single writer for all          (other Chrome profiles)
- • reads the sidebar            extension data
+ content script                 single writer for accounts,    (other Chrome profiles)
+ • reads the sidebar            chats and synced data
  • indexes message text         • sync queue + quota fitting
                                 • session vault (IndexedDB)
             ▲                   • per-request account cookies
@@ -51,25 +52,25 @@ A Chrome extension for people who use more than one [Claude.ai](https://claude.a
 Problems worth reading about if you're reviewing the code:
 
 - **Syncing an account without hijacking your session.** Calling Claude's API as account B used to mean swapping the browser's cookies, so every open Claude tab briefly became B. The service worker now attaches B's saved cookies only to its own requests through a session-scoped `declarativeNetRequest` rule, so the browser's session is never touched.
-- **Many writers, no lost updates.** Claude tabs, the popup and the service worker all update the same data. Each writer sends only the fields it changed, and the service worker applies them in order to whatever is current. A rename no longer gets overwritten by a tab's 30-second-old copy.
+- **Many writers, no lost updates.** Claude tabs, the popup and the service worker all update the same accounts and chats. Each writer sends only the fields it changed, and the service worker applies them in order to whatever is current. A rename no longer gets overwritten by a tab's 30-second-old copy.
 - **Fitting Chrome's 100 KB sync limit.** Chats are packed into chunks by exact UTF-8 byte size. When there's too much, the least recently seen chats are left out, rather than every future sync failing.
 - **Indexing across tabs.** Every open claude.ai tab can run the indexer. A Web Lock shared by all tabs makes each step atomic and keeps requests paced globally, so no chat is fetched twice.
-- **Small embeddings.** 768-dimension Gemini vectors are stored as int8 instead of JSON floats: about 1 KB per chat instead of 14 KB, with cosine similarity unchanged to within 0.1%.
+- **Small embeddings.** 768-dimension Gemini vectors are stored as int8 instead of JSON floats: about 1 KB per chat instead of 14 KB, with cosine similarity typically changing by less than 0.1%.
 
 ## Testing
 
-The test suite runs the **real extension** in headless Microsoft Edge against local fakes of claude.ai, Google sign-in and the Gemini API. The fakes decide which account you are from the cookies they actually receive. Its 39 checks cover:
+The test suite runs the **real extension** in headless Microsoft Edge against local fakes of claude.ai, Google sign-in and the Gemini API. The fakes decide which account you are from the cookies they actually receive. It covers:
 
 - account isolation during background sync;
 - the Google sign-in steps of an account switch;
 - concurrent writers and indexing across multiple tabs;
 - the sync quota, and storage that content scripts must not be able to read.
 
-Unit tests cover the merge logic and search ranking. CI runs lint, a strict type-check, the unit tests and the end-to-end suite on every push to `main` and every pull request.
+Unit tests cover the merge logic and search ranking. CI runs lint, a type-check of the TypeScript modules, the unit tests and the end-to-end suite on every push to `main` and every pull request.
 
 ## Tech stack
 
-Chrome Extension Manifest V3 · TypeScript (strict) and vanilla JavaScript · esbuild · MiniSearch (BM25) · Google Gemini embeddings · ESLint · Node test runner · GitHub Actions
+Chrome Extension Manifest V3 · vanilla JavaScript, with the search modules in strict TypeScript · esbuild · MiniSearch (BM25) · Google Gemini embeddings · ESLint · Node test runner · GitHub Actions
 
 ## Install
 
@@ -111,12 +112,19 @@ tests/                       unit tests and the end-to-end suite
 
 </details>
 
+## Limitations
+
+- **It uses claude.ai's undocumented API.** Claude can change it at any time and break the extension. Automated access may also conflict with [Anthropic's consumer terms](https://www.anthropic.com/legal/consumer-terms), so read them before using it.
+- **Saved sessions are not encrypted.** They are login cookies stored in this browser profile. Anyone who can read your profile's files could use them.
+- **Search covers the first and last message of each chat,** not the whole conversation.
+
 ## Privacy
 
-- **Stays in your browser:** chats, message text, search indexes and saved Claude sessions. Saved sessions are kept where the extension's scripts on claude.ai can't read them.
-- **Chrome Sync:** chat titles and account names go to your other Chrome profiles. Message text and sessions never do.
-- **Google Gemini, only if you turn on semantic search:** the first and last message of each indexed chat, and your search queries, are sent to Google's Gemini API using your own API key. [Gemini API terms](https://ai.google.dev/gemini-api/terms) apply.
-- **Nothing else** is sent anywhere.
+- **Stays in your browser:** chats, message text, search indexes and saved Claude sessions. Saved sessions are unencrypted, but kept where the extension's scripts on claude.ai can't read them.
+- **Chrome Sync:** chat titles, links and dates, plus account names and email addresses, go to your other Chrome profiles. Message text and sessions never do.
+- **Google Gemini, only if you turn on semantic search:** text from the first and last message of each indexed chat (up to 2,000 characters in total), and your search queries, are sent to Google's Gemini API using your own API key. [Gemini API terms](https://ai.google.dev/gemini-api/terms) apply.
+- **Google sign-in:** when you switch to an account that needs a fresh Google login, its email address is passed to Google to preselect it.
+- **Nothing else** is sent to any other service.
 
 ## License
 
