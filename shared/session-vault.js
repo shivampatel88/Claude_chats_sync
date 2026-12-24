@@ -1,5 +1,5 @@
 // shared/session-vault.js
-// Provides persistent multi-session cookie snapshotting, restoration, and transient background swapping.
+// Saves the browser's Claude session cookies per account and restores them on an account switch.
 // Compatible with both background service worker (self) and popup context (window).
 
 "use strict";
@@ -230,10 +230,17 @@
     return vault[targetAccountId];
   }
 
+  async function expiredResult(accountId) {
+    await markSessionExpired(accountId);
+    return { ok: false, expired: true, error: "Session expired for this account. Please log in again." };
+  }
+
   /**
    * Restores a previously saved session for accountId into the browser cookie jar.
+   * isRejected(cookies), if given, asks the server whether the session is still valid;
+   * the worker passes it, the popup's direct fallback can't (it has no cookie rule).
    */
-  async function restoreSession(accountId) {
+  async function restoreSession(accountId, isRejected = null) {
     if (!accountId) return { ok: false, error: "NO_ACCOUNT_ID" };
     const vault = await readVault();
     const session = vault[accountId];
@@ -242,14 +249,36 @@
       return { ok: false, error: "NO_SAVED_SESSION" };
     }
 
-    // 1. Wipe current cookies
-    await clearClaudeCookies();
-
-    // 2. Inject target account's cookies
     // Sessions saved by earlier versions also hold other anthropic.com sites' cookies.
-    const count = await injectCookies(session.cookies.filter(isClaudeCookie));
+    const cookies = session.cookies.filter(isClaudeCookie);
 
-    // 3. Mark current active account in local storage
+    // 1. Check the session before touching the jar: replacing the current cookies with an
+    // expired session would only log the user out.
+    const nowSec = Date.now() / 1000;
+    const sessionKey = cookies.find(
+      (c) =>
+        c.name === "sessionKey" &&
+        c.value &&
+        (typeof c.expirationDate !== "number" || c.expirationDate > nowSec),
+    );
+    if (!sessionKey) return expiredResult(accountId);
+    if (isRejected && (await isRejected(cookies))) return expiredResult(accountId);
+
+    // 2. Swap current cookies for the target account's
+    const previousCookies = await getActiveClaudeCookies();
+    await clearClaudeCookies();
+    const count = await injectCookies(cookies);
+
+    // 3. chrome.cookies.set can fail or drop a cookie without throwing, so read the jar back
+    const jar = await getActiveClaudeCookies();
+    if (!jar.some((c) => c.name === "sessionKey" && c.value === sessionKey.value)) {
+      vWarn("Session key was not stored; putting the previous cookies back");
+      await clearClaudeCookies();
+      await injectCookies(previousCookies);
+      return { ok: false, error: "Could not restore the saved session." };
+    }
+
+    // 4. Mark current active account in local storage
     await chrome.storage.local.set({ currentAccountId: accountId });
 
     vLog(`🔓 Restored session for ${accountId} (${count} cookies injected)`);

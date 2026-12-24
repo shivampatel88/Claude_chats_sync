@@ -1,0 +1,273 @@
+// Unit tests for switching accounts through the session vault and for clearing tracked
+// data: the real service worker scripts, run against mocked chrome APIs.
+// Run: npm test   (CCT_SRC_DIR=<dir> tests another copy of the extension's sources)
+
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("fs");
+const path = require("path");
+const vm = require("vm");
+
+const SRC = process.env.CCT_SRC_DIR || path.join(__dirname, "../..");
+const plain = (value) => JSON.parse(JSON.stringify(value));
+const nowSec = () => Date.now() / 1000;
+
+const cookie = (name, value, extra = {}) => ({
+  name, value, domain: ".claude.ai", path: "/", secure: true, httpOnly: true, hostOnly: false, ...extra,
+});
+
+function storageArea(data) {
+  return {
+    data,
+    async get(keys) {
+      const names = keys == null ? Object.keys(data) : [].concat(keys);
+      return plain(Object.fromEntries(names.filter((k) => k in data).map((k) => [k, data[k]])));
+    },
+    async set(items) { Object.assign(data, plain(items)); },
+    async remove(keys) { for (const k of [].concat(keys)) delete data[k]; },
+  };
+}
+
+// Like Chrome's: setting a cookie whose expirationDate has passed deletes it, silently.
+function cookieJar(initial) {
+  let jar = [...initial];
+  const hostOf = (c) => c.domain.replace(/^\./, "");
+  const api = {
+    dropped: new Set(), // values the browser refuses to store
+    session: () => jar.find((c) => c.name === "sessionKey")?.value,
+    all: () => plain(jar),
+    async getAll({ domain }) {
+      return plain(jar.filter((c) => hostOf(c) === domain || hostOf(c).endsWith(`.${domain}`)));
+    },
+    async remove({ url, name }) {
+      const { hostname, pathname } = new URL(url);
+      jar = jar.filter((c) => !(c.name === name && hostOf(c) === hostname && c.path === pathname));
+    },
+    async set({ url, ...details }) {
+      const stored = { ...details, domain: details.domain || new URL(url).hostname, hostOnly: !details.domain };
+      jar = jar.filter((c) => !(c.name === stored.name && c.domain === stored.domain && c.path === stored.path));
+      if (stored.expirationDate <= nowSec() || api.dropped.has(stored.value)) return null;
+      jar.push(stored);
+      return stored;
+    },
+  };
+  return api;
+}
+
+// The one IndexedDB object store the vault uses.
+function fakeIndexedDB() {
+  const store = new Map();
+  const request = (result) => ({ result });
+  const objectStore = {
+    get: (key) => request(structuredClone(store.get(key))),
+    put: (value, key) => request(store.set(key, structuredClone(value)) && key),
+    delete: (key) => request(void store.delete(key)),
+  };
+  return {
+    open() {
+      const open = {
+        result: {
+          close() {},
+          transaction() {
+            const tx = { objectStore: () => objectStore };
+            setImmediate(() => tx.oncomplete());
+            return tx;
+          },
+        },
+      };
+      setImmediate(() => open.onsuccess());
+      return open;
+    },
+  };
+}
+
+function loadWorker({ jar = [], vault = {}, local = {}, fetch }) {
+  const cookies = cookieJar(jar);
+  const rules = new Map();
+  let listener;
+  const event = { addListener() {} };
+  const chrome = {
+    cookies,
+    runtime: { id: "ext", onMessage: { addListener: (fn) => (listener = fn) } },
+    storage: {
+      // Seeded as a pre-IndexedDB vault, which the vault moves over on first read.
+      local: storageArea({ ...local, sessionVault: vault }),
+      sync: storageArea({}),
+      onChanged: event,
+    },
+    tabs: { TAB_ID_NONE: -1 },
+    declarativeNetRequest: {
+      async updateDynamicRules() {},
+      async updateSessionRules({ removeRuleIds = [], addRules = [] }) {
+        removeRuleIds.forEach((id) => rules.delete(id));
+        addRules.forEach((rule) => rules.set(rule.id, rule));
+      },
+    },
+  };
+  const requests = [];
+  const context = vm.createContext({
+    chrome,
+    indexedDB: fakeIndexedDB(),
+    console: { log() {}, warn() {} },
+    fetch: async (url) => {
+      const rule = [...rules.values()][0];
+      requests.push({ url, cookie: rule?.action.requestHeaders[0].value, session: cookies.session() });
+      return fetch(url);
+    },
+    setTimeout, clearTimeout, AbortController, TextEncoder,
+  });
+  context.self = context;
+  context.importScripts = (file) =>
+    vm.runInContext(fs.readFileSync(path.join(SRC, "background", file), "utf8"), context);
+  context.importScripts("background.js");
+
+  return {
+    cookies, rules, requests,
+    local: chrome.storage.local.data,
+    sync: chrome.storage.sync,
+    vault: context.CctVault,
+    send: (message) => new Promise((resolve) => listener(message, { id: "ext" }, (res) => resolve(plain(res)))),
+  };
+}
+
+const JSON_200 = () => new Response("[]", { status: 200 });
+const session = (cookies) => ({ accountId: "acc_b", orgId: "org-b", email: "b@example.com", expired: false, cookies });
+const switchable = (overrides = {}) => loadWorker({
+  jar: [cookie("sessionKey", "key-a"), cookie("lastActiveOrg", "org-a")],
+  vault: { acc_b: session([cookie("sessionKey", "key-b", { expirationDate: nowSec() + 3600 }), cookie("lastActiveOrg", "org-b")]) },
+  local: { currentAccountId: "acc_a" },
+  fetch: JSON_200,
+  ...overrides,
+});
+const restore = (worker) => worker.send({ type: "VAULT_RESTORE_SESSION", accountId: "acc_b" });
+
+async function assertStillOnA(worker, before) {
+  assert.deepEqual(worker.cookies.all(), before);
+  assert.equal(worker.local.currentAccountId, "acc_a");
+  assert.equal(worker.rules.size, 0);
+}
+
+for (const [label, cookies] of [
+  ["expired", [cookie("sessionKey", "key-b", { expirationDate: nowSec() - 60 }), cookie("lastActiveOrg", "org-b")]],
+  ["missing", [cookie("lastActiveOrg", "org-b")]],
+]) {
+  test(`a saved session whose sessionKey is ${label} is refused and the current login kept`, async () => {
+    const worker = switchable({ vault: { acc_b: session(cookies) } });
+    const before = worker.cookies.all();
+    const res = await restore(worker);
+    assert.equal(res.ok, false);
+    assert.equal(res.expired, true);
+    assert.ok(res.error);
+    assert.equal(await worker.vault.hasSavedSession("acc_b"), false);
+    await assertStillOnA(worker, before);
+  });
+}
+
+for (const [label, fetch] of [
+  ["a 401", () => new Response("", { status: 401 })],
+  ["a JSON 403", () => new Response('{"error":{}}', { status: 403 })],
+]) {
+  test(`${label} from the server refuses the switch and keeps the current login`, async () => {
+    const worker = switchable({ fetch });
+    const before = worker.cookies.all();
+    const res = await restore(worker);
+    assert.equal(res.ok, false);
+    assert.equal(res.expired, true);
+    assert.match(worker.requests[0].cookie, /sessionKey=key-b/);
+    assert.equal(await worker.vault.hasSavedSession("acc_b"), false);
+    await assertStillOnA(worker, before);
+  });
+}
+
+for (const [label, fetch] of [
+  ["an HTML 403 (Cloudflare challenge)", () => new Response("<!DOCTYPE html>", { status: 403 })],
+  ["a network error", () => { throw new TypeError("Failed to fetch"); }],
+]) {
+  test(`${label} is inconclusive, so the switch goes ahead`, async () => {
+    const worker = switchable({ fetch });
+    const res = await restore(worker);
+    assert.equal(res.ok, true);
+    assert.equal(worker.requests.length, 1);
+    assert.equal(worker.cookies.session(), "key-b");
+    assert.equal(worker.rules.size, 0);
+    assert.equal(await worker.vault.hasSavedSession("acc_b"), true);
+  });
+}
+
+test("a session key the browser won't store rolls back to the previous cookies", async () => {
+  const worker = switchable();
+  const before = worker.cookies.all().map((c) => [c.name, c.value]).sort();
+  worker.cookies.dropped.add("key-b");
+  const res = await restore(worker);
+  assert.equal(res.ok, false);
+  assert.deepEqual(worker.cookies.all().map((c) => [c.name, c.value]).sort(), before);
+  assert.equal(worker.local.currentAccountId, "acc_a");
+});
+
+test("a valid session is checked before the jar changes, then switched to", async () => {
+  const worker = switchable();
+  const res = await restore(worker);
+  assert.deepEqual(res, { ok: true, accountId: "acc_b", count: 2 });
+  assert.equal(worker.requests.length, 1);
+  assert.equal(worker.requests[0].session, "key-a");
+  assert.equal(worker.cookies.session(), "key-b");
+  assert.equal(worker.local.currentAccountId, "acc_b");
+  assert.equal(worker.rules.size, 0);
+});
+
+test("a fresh login makes an expired session usable again", async () => {
+  const worker = switchable();
+  await worker.vault.markSessionExpired("acc_b");
+  assert.equal(await worker.vault.hasSavedSession("acc_b"), false);
+  // The user logs in to B, and the content script captures it.
+  await worker.cookies.set({ url: "https://claude.ai/", ...cookie("sessionKey", "key-b2") });
+  await worker.cookies.set({ url: "https://claude.ai/", ...cookie("lastActiveOrg", "org-b") });
+  assert.equal((await worker.send({ type: "VAULT_CAPTURE_SESSION", accountId: "acc_b", orgId: "org-b" })).ok, true);
+  assert.equal(await worker.vault.hasSavedSession("acc_b"), true);
+  assert.equal((await restore(worker)).ok, true);
+  assert.equal(worker.cookies.session(), "key-b2");
+});
+
+// A vault sync of B that is waiting for the server; answer() lets it finish.
+async function startVaultSync() {
+  let answer;
+  let arrived;
+  const answered = new Promise((resolve) => (answer = resolve));
+  const requested = new Promise((resolve) => (arrived = resolve));
+  let page = 0;
+  const worker = switchable({
+    local: { currentAccountId: "acc_a", accounts: { acc_a: { accountId: "acc_a" } }, chats: {} },
+    fetch: async () => {
+      arrived();
+      await answered;
+      return new Response(JSON.stringify(page++ ? [] : [{ uuid: "chat-1", name: "Budget" }]));
+    },
+  });
+  const syncing = worker.send({ type: "VAULT_SYNC_ACCOUNT", targetAccountId: "acc_b" });
+  await requested;
+  return { worker, syncing, answer };
+}
+const clear = (worker) =>
+  worker.send({ type: "CLEAR_TRACKED_DATA", localKeys: ["accounts", "chats", "currentAccountId"] });
+
+test("clearing during a running vault sync stays cleared", async () => {
+  const { worker, syncing, answer } = await startVaultSync();
+  const clearing = clear(worker);
+  await new Promise((resolve) => setTimeout(resolve, 50)); // let the clear get as far as it can
+  answer();
+  assert.equal((await syncing).ok, true);
+  assert.deepEqual(await clearing, { ok: true });
+  assert.deepEqual(worker.local, {});
+  // Only the account deletion tombstones survive a clear.
+  assert.deepEqual(Object.keys(worker.sync.data), ["syncDeletedAccounts"]);
+  assert.equal(await worker.vault.getSession("acc_b"), null);
+});
+
+test("a clear that fails still answers, and does not block later vault work", async () => {
+  const worker = switchable();
+  worker.sync.remove = async () => { throw new Error("sync unavailable"); };
+  assert.deepEqual(await clear(worker), { ok: false, error: "sync unavailable" });
+  assert.equal((await restore(worker)).ok, true);
+});

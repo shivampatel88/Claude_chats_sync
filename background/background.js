@@ -11,8 +11,9 @@ importScripts("../shared/session-vault.js");
 //   chrome.runtime.sendMessage({ type: 'SYNC_DATA', accounts: {...}, chats: {...} })
 // and await the response { ok: true } / { ok: false, error: '...' }.
 //
-// The queue keeps only the latest write request — stale ones are discarded
-// so that rapid scrapes don't pile up and we always converge to the latest state.
+// The queue merges every write request, in order, on top of what is already synced;
+// requests that arrive during a write are batched into the next one. Only a clear
+// (CLEAR_TRACKED_DATA) drops the writes queued before it.
 
 function mergeDeletedAccounts(base = {}, incoming = {}) {
   return { ...base, ...incoming };
@@ -256,6 +257,28 @@ function clearVaultCookieRule() {
 // A worker killed mid-sync would leave the rule installed until browser restart.
 clearVaultCookieRule();
 
+// Asks Claude whether it still accepts a saved session, without touching the cookie jar.
+// Only a definite refusal counts: a 403 with an HTML body may be a Cloudflare challenge,
+// and being offline says nothing about the session. Call it under the vault lock.
+async function isSessionRejected(cookies) {
+  try {
+    await setVaultCookieRule(claudeCookieHeader(cookies));
+    const res = await fetchWithTimeout("https://claude.ai/api/organizations", {
+      credentials: "omit",
+      headers: { Accept: "application/json" },
+    });
+    if (res.status === 401) return true;
+    if (res.status !== 403) return false;
+    await res.json(); // throws on an HTML body
+    return true;
+  } catch (err) {
+    bgLog("Session check inconclusive:", err && err.message);
+    return false;
+  } finally {
+    await clearVaultCookieRule();
+  }
+}
+
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   // Validate sender
   if (_sender && _sender.id && _sender.id !== chrome.runtime.id) {
@@ -280,9 +303,11 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
 
   // CLEAR_TRACKED_DATA: the popup's "Clear tracked data". Each part goes through the
-  // writer that owns it, so no write already in flight can land after the clear.
+  // writer that owns it, so no write already in flight can land after the clear. The
+  // vault lock is held throughout: a running VAULT_SYNC_ACCOUNT finishes (and writes its
+  // chats) first, instead of writing them back after local and synced data were cleared.
   if (message.type === "CLEAR_TRACKED_DATA") {
-    (async () => {
+    withVaultLock(async () => {
       const clearLocal = () => chrome.storage.local.remove(message.localKeys || []);
       const localCleared = localWriteMutex.then(clearLocal, clearLocal);
       localWriteMutex = localCleared.catch(() => {});
@@ -294,9 +319,9 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       });
       if (!syncCleared.ok) throw new Error(syncCleared.error);
 
-      await withVaultLock(() => self.CctVault.clearVault());
+      await self.CctVault.clearVault();
       sendResponse({ ok: true });
-    })().catch((err) => sendResponse({ ok: false, error: err && err.message ? err.message : String(err) }));
+    }).catch((err) => sendResponse({ ok: false, error: err && err.message ? err.message : String(err) }));
     return true;
   }
 
@@ -369,13 +394,13 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return true;
   }
 
-  // VAULT_RESTORE_SESSION: restores saved session into browser cookie jar
+  // VAULT_RESTORE_SESSION: restores saved session into browser cookie jar, unless it has expired
   if (message.type === "VAULT_RESTORE_SESSION") {
     const { accountId } = message;
     withVaultLock(async () => {
       try {
         if (self.CctVault && accountId) {
-          const res = await self.CctVault.restoreSession(accountId);
+          const res = await self.CctVault.restoreSession(accountId, isSessionRejected);
           sendResponse(res);
           return;
         }
@@ -387,8 +412,9 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return true;
   }
 
-  // VAULT_SYNC_ACCOUNT: performs transient background swap, fetches conversations from Claude API,
-  // syncs them to storage, and immediately restores original active session cookies!
+  // VAULT_SYNC_ACCOUNT: fetches the account's conversations from Claude's API using its vaulted
+  // cookies (attached by the DNR rule above, so the browser's cookie jar is never touched)
+  // and syncs them to storage.
   if (message.type === "VAULT_SYNC_ACCOUNT") {
     const { targetAccountId } = message;
     bgLog(`⚡ VAULT_SYNC_ACCOUNT requested for: ${targetAccountId}`);
