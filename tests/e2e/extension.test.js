@@ -69,6 +69,7 @@ const DEBUG = Boolean(process.env.CCT_E2E_DEBUG);
 const EXTENSION_NAME = JSON.parse(fs.readFileSync(path.join(EXT_DIR, "manifest.json"), "utf8")).name;
 const PAGE_SIZE = 2; // the fake caps conversation pages well below the requested limit
 const API_KEY = "test-gemini-key";
+const MIDDLE_WORD = "marmalade"; // in every chat, but neither in its first nor its last message
 
 // Deterministic stand-in for a Gemini embedding of `text` (768 floats, many decimals).
 function fakeEmbedding(text) {
@@ -176,7 +177,11 @@ function startFakeClaude(tmp) {
       await sleep(contentDelayMs);
       const title = (apiChats(who).find(([id]) => id === content[2]) || [])[1];
       if (!title) return json(404, {});
-      return json(200, { chat_messages: [{ sender: "human", text: `About ${title}` }, { sender: "assistant", text: `Notes on ${title}` }] });
+      return json(200, { chat_messages: [
+        { sender: "human", text: `About ${title}` },
+        { sender: "assistant", text: `Halfway through: ${MIDDLE_WORD} for ${title}` },
+        { sender: "assistant", text: `Notes on ${title}` },
+      ] });
     }
     if (url.pathname.startsWith("/api/")) return json(404, {});
 
@@ -578,7 +583,7 @@ async function run() {
       fetchesPerChat[id] = (fetchesPerChat[id] || 0) + 1;
     }
     const fetchGaps = contentFetches.slice(1).map((r, i) => r.at - contentFetches[i].at);
-    const indexed = await swCdp.evaluate(`chrome.storage.local.get("searchIndex_${accA}").then(d => Object.keys(d["searchIndex_${accA}"] || {}))`);
+    const indexed = await swCdp.evaluate(`self.cctMessages.list("${accA}").then((chats) => chats.map((c) => c.storageId))`);
     const queueEnd = await swCdp.evaluate(`chrome.storage.local.get("indexingQueue").then(({ indexingQueue: q }) => q && { status: q.status, pending: q.pendingChatIds.length, done: q.doneChatIds.length })`);
     const tabsHidden = [await tabCdp.evaluate("document.hidden"), await tab2Cdp.evaluate("document.hidden")];
     const aIds = apiChats("A").map(([id]) => id);
@@ -609,13 +614,13 @@ async function run() {
     })`);
     await sleep(500);
     const hiddenStates = [await tabCdp.evaluate("document.hidden"), await tab2Cdp.evaluate("document.hidden")];
-    await swCdp.evaluate(`chrome.storage.local.remove(["searchIndex_${accA}", "embeddingIndex_${accA}", "indexingQueue"])`);
+    await swCdp.evaluate(`Promise.all([self.cctMessages.clear(), chrome.storage.local.remove(["embeddingIndex_${accA}", "indexingQueue"])]).then(() => true)`);
     await popupCdp.evaluate(`chrome.tabs.sendMessage(window.__visibleClaudeTab, { type: "CCT_INDEX_ACCOUNT", accountId: "${accA}", orgId: null, apiKey: "${API_KEY}" })`);
     await waitFor("re-indexing to start", () => swCdp.evaluate(`chrome.storage.local.get("indexingQueue").then(d => d.indexingQueue && d.indexingQueue.status === "running")`)).catch(() => null);
     await popupCdp.evaluate(`chrome.tabs.sendMessage(window.__hiddenClaudeTab, { type: "CCT_RESUME_INDEXING" })`);
     await waitFor("re-indexing to finish", () => swCdp.evaluate(`chrome.storage.local.get("indexingQueue").then(d => d.indexingQueue && d.indexingQueue.status === "complete")`), 40000).catch(() => null);
-    const reindexed = await swCdp.evaluate(`Promise.all([chrome.storage.local.get("searchIndex_${accA}"), chrome.storage.local.get("indexingQueue")])
-      .then(([idx, q]) => ({ indexed: Object.keys(idx["searchIndex_${accA}"] || {}).length, status: q.indexingQueue && q.indexingQueue.status }))`);
+    const reindexed = await swCdp.evaluate(`Promise.all([self.cctMessages.list("${accA}"), chrome.storage.local.get("indexingQueue")])
+      .then(([chats, q]) => ({ indexed: chats.length, status: q.indexingQueue && q.indexingQueue.status }))`);
     const oneTabHidden = hiddenStates.filter(Boolean).length === 1;
     check("indexing finishes even when one Claude tab is in the background", oneTabHidden && reindexed.indexed === aIds.length && reindexed.status === "complete", `hidden=${JSON.stringify(hiddenStates)} ${JSON.stringify(reindexed)}`);
     await popupCdp.evaluate(`chrome.tabs.remove(${coverTabId})`);
@@ -745,7 +750,7 @@ async function run() {
       const { targetInfos } = await browserCdp.send("Target.getTargets");
       for (const t of targetInfos) if (t.type === "page" && t.targetId !== popupId) await browserCdp.send("Target.closeTarget", { targetId: t.targetId });
       await sleep(1000); // let the worker finish what those pages last sent it
-      await swCdp.evaluate(`Promise.all([chrome.storage.local.clear(), chrome.storage.sync.clear(), self.CctVault.clearVault()]).then(() => true)`);
+      await swCdp.evaluate(`Promise.all([chrome.storage.local.clear(), chrome.storage.sync.clear(), self.CctVault.clearVault(), self.cctMessages.clear()]).then(() => true)`);
       await logInAsA();
     };
     const openClaudeTab = async (pathname = "/") => {
@@ -789,9 +794,11 @@ async function run() {
       if (button) button.click();
       return !!button;
     })()`));
-    const indexedKeys = () => swCdp.evaluate(`chrome.storage.local.get(null).then((all) => Object.entries(all)
-      .filter(([key]) => /^(searchIndex|embeddingIndex)/.test(key))
-      .flatMap(([key, rows]) => Object.keys(rows || {}).filter((sid) => sid.startsWith("${accA}:")).map((sid) => key.split("_")[0] + " " + sid)))`);
+    const indexedKeys = () => swCdp.evaluate(`Promise.all([self.cctMessages.list("${accA}"), chrome.storage.local.get("embeddingIndex_${accA}")])
+      .then(([chats, stored]) => [
+        ...chats.map((c) => "text " + c.storageId),
+        ...Object.keys(stored["embeddingIndex_${accA}"] || {}).map((sid) => "embedding " + sid),
+      ])`);
 
     // ── Restoring a dead saved session ──
     for (const [kind, sessionValue, expirationDate] of [
@@ -926,7 +933,22 @@ async function run() {
       const kept = await indexedKeys();
       return [
         [tracked && tracked.accountId === accA && tracked.title === A_EXTRA[1], `chat=${JSON.stringify(tracked)}`],
-        [kept.includes(`searchIndex ${extraSid}`), `after the scan=${JSON.stringify(scanned)} after reopening=${JSON.stringify(kept)}`],
+        [kept.includes(`text ${extraSid}`), `after the scan=${JSON.stringify(scanned)} after reopening=${JSON.stringify(kept)}`],
+      ];
+    });
+
+    // ── Words in the middle of a conversation ──
+    await scenario(["search finds a word from the middle of a chat, and shows the passage"], async () => {
+      await popupCdp.evaluate(`(() => {
+        const input = document.getElementById("searchInput");
+        input.value = "${MIDDLE_WORD}";
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        return true;
+      })()`);
+      const rows = () => popupCdp.evaluate(`[...document.querySelectorAll("#chatList .chat-item .chat-snippet")].map((el) => el.textContent)`);
+      const snippets = await waitFor("results", async () => { const found = await rows(); return found.length ? found : null; }, 5000).catch(() => []);
+      return [
+        [snippets.length === aIds.length && snippets.every((text) => text.includes(MIDDLE_WORD)), JSON.stringify(snippets)],
       ];
     });
 

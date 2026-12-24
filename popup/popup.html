@@ -109,7 +109,7 @@
             <span>Scan every account: <strong id="globalIndexStatusText">Off</strong></span>
             <button id="globalIndexToggleBtn" class="btn" type="button">Turn on</button>
           </div>
-          <p class="drawer-hint">Saves the first and last message of each chat in this browser so you can search them. An account is scanned while it's open on claude.ai.</p>
+          <p class="drawer-hint">Saves the messages of each chat in this browser so you can search them. An account is scanned while it's open on claude.ai.</p>
         </div>
 
         <div id="indexSection" class="drawer-section" style="display: none;">
@@ -141,7 +141,7 @@
             </div>
             <div id="apiKeyValidationStatus" class="api-key-status" role="status"></div>
             <p class="drawer-hint">
-              Only needed to search by meaning. Each scanned chat's first and last messages, and your searches, are sent to Google's Gemini API with this key.
+              Only needed to search by meaning. A short extract of each scanned chat (from its first and last messages), and your searches, are sent to Google's Gemini API with this key.
               <a href="https://aistudio.google.com/" target="_blank">Get a free key</a>
             </p>
           </div>
@@ -227,8 +227,8 @@
   <script src="../shared/diag-logger.js"></script>
   <script src="../shared/shared.js"></script>
   <script src="../shared/session-vault.js"></script>
+  <script src="../dist/shared/message-index.js"></script>
   <script src="../dist/shared/search-storage.js"></script>
-  <script src="../shared/vendor/minisearch.js"></script>
   <script src="../dist/shared/search-engine.js"></script>
   <script src="../dist/shared/embedding-api.js"></script>
   <script src="popup.js"></script>

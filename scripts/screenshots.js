@@ -94,8 +94,8 @@ function demoStorage() {
       accountId, orgId: a.org, email: a.email, savedAt: now - 2 * HOUR * 60000, expired: false,
       cookies: [{ name: "sessionKey", value: "demo", domain: ".claude.ai", path: "/", secure: true, expirationDate: now / 1000 + 86400 * 20 }],
     };
-    local[`searchIndex_${accountId}`] = {};
   }
+  const messages = [];
   CHATS.forEach(([key, minutes, title, opts = {}], i) => {
     const accountId = idOf(key);
     const chatId = `d0000000-0000-4000-8000-${String(i).padStart(12, "0")}`;
@@ -106,10 +106,9 @@ function demoStorage() {
       firstSeen: at, lastSeen: now, serverUpdatedAt: at,
     };
     if (opts.starred) local.starredChatIds.push(storageId);
-    const [firstMessage, lastMessage] = opts.indexed || [title, ""];
-    local[`searchIndex_${accountId}`][storageId] = { storageId, accountId, chatId, firstMessage, lastMessage, indexedAt: now, serverUpdatedAt: at };
+    messages.push({ accountId, chatId, serverUpdatedAt: at, messages: opts.indexed || [title] });
   });
-  return local;
+  return { local, messages };
 }
 
 // ─── Stub that runs in the page before any popup script ─────────────────────
@@ -285,6 +284,7 @@ async function connect(wsUrl) {
 }
 
 async function takeShot(shot, base, debugPort) {
+  const demo = demoStorage();
   const target = await (await fetch(`http://127.0.0.1:${debugPort}/json/new?about:blank`, { method: "PUT" })).json();
   const cdp = await connect(target.webSocketDebuggerUrl);
   try {
@@ -292,11 +292,13 @@ async function takeShot(shot, base, debugPort) {
     await cdp.send("Page.enable");
     await cdp.send("Emulation.setDeviceMetricsOverride", { width: WIDTH, height: HEIGHT, deviceScaleFactor: SCALE, mobile: false });
     await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
-      source: `if (location.protocol === "http:") (${installChromeStub})(${JSON.stringify(demoStorage())}, ${JSON.stringify(shot.page)}, ${CLOCK_OFFSET});`,
+      source: `if (location.protocol === "http:") (${installChromeStub})(${JSON.stringify(demo.local)}, ${JSON.stringify(shot.page)}, ${CLOCK_OFFSET});`,
     });
     await cdp.send("Page.navigate", { url: `${base}/popup/popup.html` });
     await waitFor("the chat list", () => cdp.evaluate(`!!document.getElementById("chatList") && document.getElementById("chatList").innerText.includes(${JSON.stringify(CHATS[0][2])})`));
     await waitFor("the glass", () => cdp.evaluate(`document.documentElement.dataset.glassSource === "tab"`));
+
+    await cdp.evaluate(`Promise.all(${JSON.stringify(demo.messages)}.map((chat) => cctMessages.put(chat))).then(() => refreshMessageIndex())`);
 
     const skip = shot.prepare && (await shot.prepare(cdp));
     if (skip) {
@@ -330,7 +332,8 @@ async function takeShot(shot, base, debugPort) {
   }
 }
 
-async function main() {
+// Serves the working tree and runs `use(base, debugPort)` with a browser that is closed after.
+async function withBrowser(use) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "cct-shots-"));
   const profile = path.join(tmp, "profile");
   const server = await startServer();
@@ -347,7 +350,7 @@ async function main() {
     const portFile = path.join(profile, "DevToolsActivePort");
     const debugPort = await waitFor("the browser", () => fs.existsSync(portFile) && fs.readFileSync(portFile, "utf8").split("\n")[0].trim());
     const base = `http://127.0.0.1:${server.address().port}`;
-    for (const shot of SHOTS) await takeShot(shot, base, debugPort);
+    await use(base, debugPort);
   } finally {
     const exited = new Promise((resolve) => browser.once("exit", resolve));
     browser.kill();
@@ -361,7 +364,17 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error(`FAILED   ${err.message}`);
-  process.exitCode = 1;
-});
+async function main() {
+  await withBrowser(async (base, debugPort) => {
+    for (const shot of SHOTS) await takeShot(shot, base, debugPort);
+  });
+}
+
+if (require.main === module) {
+  main().catch((err) => {
+    console.error(`FAILED   ${err.message}`);
+    process.exitCode = 1;
+  });
+}
+
+module.exports = { withBrowser, connect, waitFor }; // for benchmark-search.js

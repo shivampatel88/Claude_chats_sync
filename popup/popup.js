@@ -7,7 +7,6 @@ const STORAGE_KEYS = {
   syncStatus: "syncStatus",
 };
 
-let searchIndexHandle = null;
 let indexProgressPollTimer = null;
 
 
@@ -470,10 +469,8 @@ function renderAccountSettings() {
     if (window.CCT_DEV_MODE) {
       const show = (id, value) => { document.getElementById(id).textContent = value; };
       show("statTotalChats", Object.values(state.chats || {}).filter((c) => c.accountId === account.accountId).length);
-      if (window.getAllChatContentForAccount) {
-        window.getAllChatContentForAccount(account.accountId)
-          .then((records) => show("statScannedChats", records.length)).catch(() => {});
-      }
+      window.cctMessages.list(account.accountId)
+        .then((chats) => show("statScannedChats", chats.length)).catch(() => {});
       if (window.getAllEmbeddings) {
         window.getAllEmbeddings()
           .then((all) => show("statEmbeddings", Object.keys(all || {}).filter((k) => k.startsWith(account.accountId + ":")).length))
@@ -751,16 +748,12 @@ async function updateIndexStatusUI(account) {
         );
         await persistData();
         await stopIndexing(account.accountId);
-        if (window.deleteChatContentForAccount) {
-          await window.deleteChatContentForAccount(account.accountId);
-        }
+        await window.cctMessages.deleteAccount(account.accountId);
         // Phase B: also clear embeddings for this account
         if (window.deleteEmbeddingsForAccount) {
           await window.deleteEmbeddingsForAccount(account.accountId);
         }
-        if (window.buildSearchIndex) {
-          searchIndexHandle = await window.buildSearchIndex();
-        }
+        await refreshMessageIndex();
         render();
       }
     };
@@ -768,11 +761,8 @@ async function updateIndexStatusUI(account) {
     if (!q || q.accountId !== account.accountId || q.status === "idle") {
       // Try to find the most recently indexed record for this account to show a real timestamp
       let lastIndexedAt = 0;
-      if (window.getAllChatContentForAccount) {
-        const records = await window.getAllChatContentForAccount(account.accountId);
-        for (const rec of records) {
-          if ((rec.indexedAt || 0) > lastIndexedAt) lastIndexedAt = rec.indexedAt;
-        }
+      for (const chat of await window.cctMessages.list(account.accountId)) {
+        lastIndexedAt = Math.max(lastIndexedAt, chat.indexedAt);
       }
 
       if (lastIndexedAt > 0) {
@@ -1288,7 +1278,7 @@ function makeChatItem(chat) {
   if (chat._snippet) {
     const snippetEl = document.createElement("span");
     snippetEl.className = "chat-snippet";
-    const qTokens = state.query.trim().split(/\s+/).filter((t) => t.length >= 2);
+    const qTokens = window.cctMessages.tokenize(state.query);
     if (qTokens.length > 0) {
       const pattern = qTokens.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
       const regex = new RegExp(`(${pattern})`, "gi");
@@ -1373,187 +1363,99 @@ function getDayGroup(timestamp) {
   }
 }
 
+let searchRun = 0; // the newest renderChats(); older ones must not draw over it
+
 function renderChats() {
+  const run = ++searchRun;
   const list = document.getElementById("chatList");
-  let allChats = visibleChats(); // already sorted by compareChats (starred first)
   const summary = document.getElementById("searchSummary");
+  const titleMatches = visibleChats(); // already sorted by compareChats (starred first)
+  const query = state.query.trim();
+  if (!query) {
+    _renderChatListItems(list, summary, titleMatches);
+    return;
+  }
 
-  const queryRaw = state.query.trim();
-  let isSemanticPossible = false;
-  if (queryRaw && searchIndexHandle && window.searchContent) {
-    const apiKey = state.semanticSettings && state.semanticSettings.apiKey;
-    isSemanticPossible = !!(
-      state.semanticSettings &&
-      state.semanticSettings.enabled &&
-      apiKey &&
-      window.searchContentHybrid &&
-      window.generateEmbedding
-    );
+  const { searchMode, activeAccountId } = state;
+  const { enabled, apiKey } = state.semanticSettings || {};
+  const canSearchByMeaning = Boolean(enabled && apiKey);
+  const search = async (embedding, mode) => {
+    const hits = await window.searchContentHybrid(query, embedding, mode, activeAccountId);
+    return hits.map((hit) => ({ ...findTrackedChat(hit.storageId), _snippet: hit.snippet, _score: hit.score }))
+      .filter((chat) => chat.storageId && (activeAccountId === "all" || chat.accountId === activeAccountId));
+  };
+  // Chats whose title matches come first, then the ones that only match inside.
+  const withTitleMatches = (hits) => {
+    const byId = new Map(hits.map((chat) => [chat.storageId, chat]));
+    const titled = titleMatches.map((chat) => byId.get(chat.storageId) || chat);
+    const titledIds = new Set(titleMatches.map((chat) => chat.storageId));
+    titled.sort((a, b) => (b._score || 0) - (a._score || 0));
+    return [...titled, ...hits.filter((chat) => !titledIds.has(chat.storageId))];
+  };
+  const draw = (chats, note, isWarning) => {
+    _renderChatListItems(list, summary, chats);
+    if (note) summary.textContent = `${summary.textContent}${note}`;
+    summary.classList.toggle("is-warning", Boolean(isWarning));
+  };
 
-    if (state.searchMode !== "text" && isSemanticPossible) {
-      const activeAccountAtTrigger = state.activeAccountId;
-      const searchModeAtTrigger = state.searchMode;
-      // Snapshot the pure title-only matches NOW (before keyword baseline mutates allChats).
-      // The async callback must not rely on the allChats reference because the
-      // keyword baseline path below pushes content results into it, which would
-      // cause the hybrid callback to include those content hits in titleMatchIds
-      // and skip adding proper snippets/scores to them from the semantic results.
-      const titleOnlyChats = [...allChats];
-
-      const findChat = (sid) => {
-        if (state.chats[sid]) return state.chats[sid];
-        const chatId = sid.includes(':') ? sid.split(':')[1] : sid;
-        return Object.values(state.chats || {}).find((c) => c.chatId === chatId);
-      };
-
-      // Run semantic or hybrid search asynchronously
-      window
-        .generateEmbedding(queryRaw, apiKey)
-        .then((queryEmbedding) => {
-          return window.searchContentHybrid(
-            searchIndexHandle,
-            queryRaw,
-            queryEmbedding,
-            state.searchMode,
-            state.activeAccountId,
-          );
-        })
-        .then((results) => {
-          if (state.query.trim() !== queryRaw || state.activeAccountId !== activeAccountAtTrigger || state.searchMode !== searchModeAtTrigger) return;
-          const finalChats = [];
-          if (state.searchMode === "semantic") {
-            // Pure semantic: only show semantic matches, sorted by score
-            for (const res of results) {
-              const chatObj = findChat(res.storageId);
-              if (chatObj) {
-                if (state.activeAccountId !== "all" && chatObj.accountId !== state.activeAccountId) continue;
-                finalChats.push({ ...chatObj, _snippet: res.snippet, _score: res.score });
-              }
-            }
-            // Sort by semantic relevance score descending
-            finalChats.sort((a, b) => (b._score || 0) - (a._score || 0));
-          } else {
-            // Hybrid: merge title matches with scored semantic+keyword results.
-            // Use the frozen titleOnlyChats snapshot (NOT the mutated allChats) so
-            // that content keyword hits from the baseline render don't bleed into
-            // the titleMatchIds set and suppress proper hybrid scoring.
-            const titleMatchIds = new Set(titleOnlyChats.map((c) => c.storageId));
-            // Build a score-lookup for hybrid results so we can sort by relevance
-            const scoreMap = new Map();
-            for (const r of results) {
-              const chatObj = findChat(r.storageId);
-              const sid = chatObj ? chatObj.storageId : r.storageId;
-              scoreMap.set(sid, { score: r.score, snippet: r.snippet });
-            }
-
-            // Start from title matches, inject hybrid snippet+score where available
-            for (const chat of titleOnlyChats) {
-              const hybridData = scoreMap.get(chat.storageId);
-              finalChats.push(hybridData
-                ? { ...chat, _snippet: hybridData.snippet, _score: hybridData.score }
-                : { ...chat, _score: 0 }
-              );
-            }
-            // Add content-only matches (not in title list) from hybrid results
-            for (const res of results) {
-              const chatObj = findChat(res.storageId);
-              if (chatObj) {
-                if (state.activeAccountId !== "all" && chatObj.accountId !== state.activeAccountId) continue;
-                if (!titleMatchIds.has(chatObj.storageId)) {
-                  titleMatchIds.add(chatObj.storageId);
-                  finalChats.push({ ...chatObj, _snippet: res.snippet, _score: res.score });
-                }
-              }
-            }
-            // Sort by hybrid relevance score descending (most relevant first)
-            finalChats.sort((a, b) => (b._score || 0) - (a._score || 0));
-          }
-          _renderChatListItems(list, summary, finalChats);
-        })
-        .catch((err) => {
-          console.warn("Semantic search failed:", err);
-          // As above: a late failure must not overwrite the results of a newer search.
-          if (state.query.trim() !== queryRaw || state.activeAccountId !== activeAccountAtTrigger || state.searchMode !== searchModeAtTrigger) return;
-          const showNote = () => {
-            const isRateLimit = String(err).includes('RATE_LIMITED') || String(err).includes('429');
-            summary.textContent = isRateLimit
-              ? "Gemini is limiting requests, so these match your exact words."
-              : "Couldn't search by meaning, so these match your exact words.";
-            summary.classList.add("is-warning");
-          };
-          showNote();
-          if (state.searchMode === "semantic") {
-            const contentResults = (window.searchContent && searchIndexHandle)
-              ? window.searchContent(searchIndexHandle, queryRaw, state.activeAccountId)
-              : [];
-            const fallbackChats = [...allChats];
-            const titleMatchIds = new Set(fallbackChats.map((c) => c.storageId));
-            for (const res of contentResults) {
-              const chatObj = findChat(res.storageId);
-              if (!chatObj) continue;
-              if (state.activeAccountId !== "all" && chatObj.accountId !== state.activeAccountId) continue;
-              if (!titleMatchIds.has(chatObj.storageId)) {
-                titleMatchIds.add(chatObj.storageId);
-                fallbackChats.push({ ...chatObj, _snippet: res.snippet, _score: res.score });
-              }
-            }
-            fallbackChats.sort((a, b) => (b._score || 0) - (a._score || 0));
-            _renderChatListItems(list, summary, fallbackChats);
-            showNote(); // the render above replaced it with the match count
-          }
-        });
-    }
-
-    // Also when semantic search can't run: no request was sent, so nothing would replace "Searching...".
-    if (state.searchMode !== "semantic" || !isSemanticPossible) {
-      const findChat = (sid) => {
-        if (state.chats[sid]) return state.chats[sid];
-        const chatId = sid.includes(':') ? sid.split(':')[1] : sid;
-        return Object.values(state.chats || {}).find((c) => c.chatId === chatId);
-      };
-
-      // Keyword baseline (run synchronously, sorted by BM25 score)
-      const contentResults = window.searchContent(searchIndexHandle, queryRaw, state.activeAccountId);
-      const titleMatchIds = new Set(allChats.map((c) => c.storageId));
-
-      for (const res of contentResults) {
-        const chatObj = findChat(res.storageId);
-        if (!chatObj) continue;
-        if (state.activeAccountId !== "all" && chatObj.accountId !== state.activeAccountId) continue;
-
-        if (!titleMatchIds.has(chatObj.storageId)) {
-          titleMatchIds.add(chatObj.storageId);
-          // _score is used for relevance sorting in the initial keyword render
-          const cloned = { ...chatObj, _snippet: res.snippet, _score: res.score };
-          allChats.push(cloned);
-        } else {
-          const idx = allChats.findIndex((c) => c.storageId === chatObj.storageId);
-          if (idx !== -1) {
-            allChats[idx] = { ...allChats[idx], _snippet: res.snippet, _score: res.score };
-          }
-        }
-      }
-      // Sort the merged list by relevance score so highest-scoring results appear first.
-      // Title-matched entries that had no content score get _score=undefined, treated as 0.
-      allChats.sort((a, b) => (b._score || 0) - (a._score || 0));
+  (async () => {
+    const wantsMeaning = searchMode !== "text";
+    if (searchMode === "semantic" && canSearchByMeaning) {
+      rememberListFocus(list);
+      const loading = document.createElement("p");
+      loading.className = "empty-state";
+      loading.textContent = "Searching by meaning…";
+      list.replaceChildren(loading);
+      summary.textContent = "";
     } else {
-       rememberListFocus(list);
-       const loading = document.createElement("p");
-       loading.className = "empty-state";
-       loading.textContent = "Searching by meaning…";
-       list.replaceChildren(loading);
-       summary.textContent = "";
-       return;
+      // Right after the popup opens, message search may still be loading: refreshMessageIndex()
+      // draws again when it is done.
+      const byWords = withTitleMatches(await search(null, "text"));
+      if (run !== searchRun) return;
+      const note = !window.cctMessages.index.loaded
+        ? " in titles, still loading messages…"
+        : wantsMeaning && canSearchByMeaning
+          ? ", still searching by meaning…"
+          : searchMode === "semantic"
+            ? " for your exact words. To search by meaning, add a Gemini API key in settings."
+            : "";
+      draw(byWords, note, searchMode === "semantic");
     }
-  }
+    if (!wantsMeaning || !canSearchByMeaning) return;
 
-  _renderChatListItems(list, summary, allChats);
-  if (queryRaw && searchIndexHandle && window.searchContent && state.searchMode === "hybrid" && isSemanticPossible) {
-    summary.textContent += ", still searching by meaning…";
-  }
-  if (queryRaw && searchIndexHandle && window.searchContent && state.searchMode === "semantic" && !isSemanticPossible) {
-    summary.textContent += " for your exact words. To search by meaning, add a Gemini API key in settings.";
-    summary.classList.add("is-warning");
+    try {
+      const embedding = await window.generateEmbedding(query, apiKey);
+      const hits = await search(embedding, searchMode);
+      if (run === searchRun) draw(searchMode === "semantic" ? hits : withTitleMatches(hits));
+    } catch (err) {
+      console.warn("Semantic search failed:", err);
+      const byWords = withTitleMatches(await search(null, "text"));
+      if (run !== searchRun) return; // a late failure must not replace a newer search
+      draw(byWords, /RATE_LIMITED|429/.test(String(err))
+        ? " for your exact words, because Gemini is limiting requests."
+        : " for your exact words. Couldn't search by meaning.", true);
+    }
+  })().catch((err) => {
+    console.warn("Message search failed:", err);
+    if (run === searchRun) draw(titleMatches, " in titles. Couldn't search messages.", true);
+  });
+}
+
+function findTrackedChat(storageId) {
+  if (state.chats[storageId]) return state.chats[storageId];
+  const chatId = storageId.split(":")[1];
+  return Object.values(state.chats).find((chat) => chat.chatId === chatId);
+}
+
+// Loads what a scan added or removed, without holding up the popup.
+async function refreshMessageIndex() {
+  try {
+    await window.cctMessages.prune();
+    const wasLoaded = window.cctMessages.index.loaded;
+    const changed = await window.cctMessages.index.refresh();
+    if ((changed || !wasLoaded) && state.query.trim()) renderChats();
+  } catch (err) {
+    console.warn("[CCT] Message index refresh failed:", err);
   }
 }
 
@@ -1865,23 +1767,14 @@ async function reloadData() {
   }
   rememberStored(accounts, chats);
 
-  // Phase A Search Engine: build index
-  if (window.buildSearchIndex) {
-    searchIndexHandle = await window.buildSearchIndex();
-  }
+  refreshMessageIndex(); // not awaited: the chat list doesn't need it
 
-  // Garbage-collect stale searchIndex/embeddingIndex entries whose chatId no
+  // Garbage-collect stale embeddingIndex entries whose chatId no
   // longer exists in sync storage (deleted chats, removed accounts, etc.)
   if (window.pruneOrphanedIndexEntries && Object.keys(state.chats).length > 0) {
     const validIds = new Set(Object.keys(state.chats));
-    const { prunedText, prunedEmbeddings } = await window.pruneOrphanedIndexEntries(validIds);
-    if (prunedText > 0 || prunedEmbeddings > 0) {
-      console.log(`[CCT] Pruned ${prunedText} stale text entries, ${prunedEmbeddings} stale embeddings`);
-      // Rebuild the search index now that stale entries are gone
-      if (window.buildSearchIndex) {
-        searchIndexHandle = await window.buildSearchIndex();
-      }
-    }
+    const { prunedEmbeddings } = await window.pruneOrphanedIndexEntries(validIds);
+    if (prunedEmbeddings > 0) console.log(`[CCT] Pruned ${prunedEmbeddings} stale embeddings`);
   }
 
   state.searchMode = local.searchMode || "hybrid";
@@ -2254,9 +2147,7 @@ function bindEvents() {
       rememberStored(accounts, chats);
 
       await stopIndexing(account.accountId);
-      if (window.deleteChatContentForAccount) {
-        await window.deleteChatContentForAccount(account.accountId);
-      }
+      await window.cctMessages.deleteAccount(account.accountId);
       if (window.deleteEmbeddingsForAccount) {
         await window.deleteEmbeddingsForAccount(account.accountId);
       }
@@ -2264,10 +2155,7 @@ function bindEvents() {
         await window.CctVault.removeSavedSession(account.accountId);
       }
 
-      // Rebuild search index after deletion
-      if (window.buildSearchIndex) {
-        searchIndexHandle = await window.buildSearchIndex();
-      }
+      await refreshMessageIndex();
 
       render();
       (Object.keys(state.accounts).length > 0 ? settingsAccountSelect : tabs.accounts).focus();
@@ -2363,7 +2251,7 @@ function bindEvents() {
       await chrome.storage.local.remove(["indexingQueue"]);
       const allLocal = await storageGet(null);
       const dynamicIndexKeys = Object.keys(allLocal).filter(
-        (k) => k.startsWith("searchIndex") || k.startsWith("embeddingIndex")
+        (k) => k.startsWith("embeddingIndex")
       );
       // The worker clears local data, synced data and the session vault through the
       // writers that own them, so a sync already on its way can't restore them.
@@ -2391,7 +2279,7 @@ function bindEvents() {
 
       await storageSet({ rescrapeRequested: Date.now() });
 
-      searchIndexHandle = null;
+      refreshMessageIndex();
 
       state.accounts = {};
       state.chats = {};
@@ -2412,6 +2300,7 @@ function bindEvents() {
   chrome.storage.onChanged.addListener((changes, areaName) => {
     if (isSyncing) return; // block re-entrant reloads triggered by our own sync write
     if (areaName !== "local") return; // only react to local writes from the content script
+    if (changes.indexingQueue) refreshMessageIndex(); // a scan stored another chat
     if (
       changes.accounts ||
       changes.chats ||

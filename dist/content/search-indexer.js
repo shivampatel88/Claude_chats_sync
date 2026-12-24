@@ -22,6 +22,12 @@
     }
     return "";
   }
+  async function askWorker(message) {
+    const response = await chrome.runtime.sendMessage(message);
+    if (!response || !response.ok) throw new Error(response?.error || "No answer from the service worker");
+    return response;
+  }
+  const MAX_CHAT_CHARS = 1e6;
   async function fetchChatContent(orgId, chatId) {
     cctLog(`Fetching chat content for ${chatId}...`);
     try {
@@ -48,12 +54,16 @@
       const firstHumanMsg = messages.find((m) => m.sender === "human");
       const firstMsg = firstHumanMsg ?? messages[0];
       const lastMsg = messages[messages.length - 1];
-      let firstText = extractTextFromMessage(firstMsg).trim();
-      let lastText = extractTextFromMessage(lastMsg).trim();
-      if (firstText.length > 2e3) firstText = firstText.slice(0, 2e3);
-      if (lastText.length > 2e3) lastText = lastText.slice(0, 2e3);
+      const extract = [.../* @__PURE__ */ new Set([firstMsg, lastMsg])].map((message) => extractTextFromMessage(message).trim().slice(0, 1e3)).join(" ").trim();
+      let room = MAX_CHAT_CHARS;
+      const texts = [];
+      for (const message of messages) {
+        const text = extractTextFromMessage(message).trim().slice(0, room);
+        if (text) texts.push(text);
+        room -= text.length;
+      }
       cctLog(`Successfully fetched chat content for ${chatId}`);
-      return { firstMessage: firstText, lastMessage: lastText };
+      return { messages: texts, extract };
     } catch (err) {
       if (err instanceof RateLimitError) throw err;
       cctWarn(`Error fetching chat ${chatId}:`, err);
@@ -107,14 +117,13 @@
       await this.saveState(state);
       return true;
     }
-    // Called after each index write, for a cancellation that landed during it. The popup
-    // removes the queue and then the account's index, but a write rewrites the whole index
-    // as it read it, so it can bring back every record: delete them all again. If another
-    // run is stored instead, nobody turned this account off and the record can stay.
+    // Called after each embedding write, for a cancellation that landed during it. The popup
+    // removes the queue and then the account's embeddings, but a write rewrites them all as
+    // it read them, so it can bring back every one: delete them again. If another run is
+    // stored instead, nobody turned this account off and the embedding can stay.
     async undoWriteIfCancelled(state) {
       const stored = (await chrome.storage.local.get([this.key]))[this.key];
       if (stored) return stored.runId !== state.runId;
-      await window.deleteChatContentForAccount?.(state.accountId);
       await window.deleteEmbeddingsForAccount?.(state.accountId);
       return true;
     }
@@ -292,25 +301,17 @@
           if (await this.isCancelled(state)) return;
           if (content) {
             const serverUpdatedAt = state.updatedAtMap[chatId] ?? 0;
-            const { putChatContent, generateEmbedding, putEmbedding } = window;
-            if (putChatContent) {
-              await putChatContent({
-                storageId,
-                accountId: state.accountId,
-                chatId,
-                firstMessage: content.firstMessage,
-                lastMessage: content.lastMessage,
-                indexedAt: Date.now(),
-                serverUpdatedAt
-              });
-              if (await this.undoWriteIfCancelled(state)) return;
-            } else {
-              cctWarn("putChatContent not available on window");
-            }
+            const { generateEmbedding, putEmbedding } = window;
+            const { stored } = await askWorker({
+              type: "INDEX_CHAT",
+              runId: state.runId,
+              chat: { accountId: state.accountId, chatId, serverUpdatedAt, messages: content.messages }
+            });
+            if (!stored) return;
             state.doneChatIds.push(chatId);
             if (this.semanticEnabled && this.semanticApiKey && this.embeddingError !== "invalid-key" && generateEmbedding && putEmbedding) {
               try {
-                const embedText = (content.firstMessage + " " + content.lastMessage).trim().slice(0, 2e3);
+                const embedText = content.extract;
                 if (embedText.length > 0) {
                   cctLog(`Generating embedding for ${chatId}...`);
                   const vector = await generateEmbedding(embedText, this.semanticApiKey);
@@ -448,14 +449,8 @@
     }
     const recentChats = recent.chats;
     await internalBridge.trackMissingChats?.(recentChats, targetAccountId);
-    let indexedRecords = [];
-    if (window.getAllChatContentForAccount) {
-      indexedRecords = await window.getAllChatContentForAccount(targetAccountId);
-    }
-    const indexedMap = /* @__PURE__ */ new Map();
-    for (const record of indexedRecords) {
-      indexedMap.set(record.chatId, record);
-    }
+    const { chats: indexed } = await askWorker({ type: "LIST_INDEXED_CHATS", accountId: targetAccountId });
+    const indexedMap = new Map(indexed.map((chat) => [chat.chatId, chat]));
     const existingEmbeddings = window.getAllEmbeddings ? await window.getAllEmbeddings() : {};
     const updatedAtMap = {};
     const chatIdsToProcess = [];
@@ -464,8 +459,7 @@
       updatedAtMap[chat.chatId] = serverTime;
       const existing = indexedMap.get(chat.chatId);
       const storageId = `${targetAccountId}:${chat.chatId}`;
-      const hasEmbeddableContent = !existing || Boolean(((existing.firstMessage || "") + " " + (existing.lastMessage || "")).trim());
-      const needsEmbedding = !!effectiveApiKey && !existingEmbeddings[storageId] && hasEmbeddableContent;
+      const needsEmbedding = !!effectiveApiKey && !existingEmbeddings[storageId] && !existing?.isEmpty;
       const isUpToDate = existing && existing.serverUpdatedAt > 0 && existing.serverUpdatedAt === serverTime;
       if (isUpToDate && !needsEmbedding) {
         continue;

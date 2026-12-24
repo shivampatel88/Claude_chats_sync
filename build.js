@@ -2,6 +2,7 @@ const esbuild = require('esbuild');
 
 esbuild.build({
   entryPoints: [
+    'src/shared/message-index.ts',
     'src/shared/search-storage.ts',
     'src/shared/search-engine.ts',
     'src/shared/embedding-api.ts',

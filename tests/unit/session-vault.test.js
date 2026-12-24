@@ -9,6 +9,7 @@ const assert = require("node:assert/strict");
 const fs = require("fs");
 const path = require("path");
 const vm = require("vm");
+const { IDBFactory, IDBKeyRange } = require("fake-indexeddb");
 
 const SRC = process.env.CCT_SRC_DIR || path.join(__dirname, "../..");
 const plain = (value) => JSON.parse(JSON.stringify(value));
@@ -56,33 +57,6 @@ function cookieJar(initial) {
   return api;
 }
 
-// The one IndexedDB object store the vault uses.
-function fakeIndexedDB() {
-  const store = new Map();
-  const request = (result) => ({ result });
-  const objectStore = {
-    get: (key) => request(structuredClone(store.get(key))),
-    put: (value, key) => request(store.set(key, structuredClone(value)) && key),
-    delete: (key) => request(void store.delete(key)),
-  };
-  return {
-    open() {
-      const open = {
-        result: {
-          close() {},
-          transaction() {
-            const tx = { objectStore: () => objectStore };
-            setImmediate(() => tx.oncomplete());
-            return tx;
-          },
-        },
-      };
-      setImmediate(() => open.onsuccess());
-      return open;
-    },
-  };
-}
-
 function loadWorker({ jar = [], vault = {}, local = {}, fetch }) {
   const cookies = cookieJar(jar);
   const rules = new Map();
@@ -109,7 +83,7 @@ function loadWorker({ jar = [], vault = {}, local = {}, fetch }) {
   const requests = [];
   const context = vm.createContext({
     chrome,
-    indexedDB: fakeIndexedDB(),
+    indexedDB: new IDBFactory(), IDBKeyRange, Blob, Response, CompressionStream, DecompressionStream,
     console: { log() {}, warn() {} },
     fetch: async (url) => {
       const rule = [...rules.values()][0];
@@ -128,6 +102,7 @@ function loadWorker({ jar = [], vault = {}, local = {}, fetch }) {
     local: chrome.storage.local.data,
     sync: chrome.storage.sync,
     vault: context.CctVault,
+    messages: context.cctMessages,
     send: (message, url = "chrome-extension://ext/popup/popup.html", id = "ext") =>
       new Promise((resolve) => listener(message, { id, url }, (res) => resolve(plain(res)))),
   };
@@ -298,7 +273,7 @@ test("clearing during a running vault sync stays cleared", async () => {
   answer();
   assert.equal((await syncing).ok, true);
   assert.deepEqual(await clearing, { ok: true });
-  assert.deepEqual(worker.local, {});
+  assert.deepEqual(worker.local, { migration_messageIndex_v1: true });
   // Only the account deletion tombstones survive a clear.
   assert.deepEqual(Object.keys(worker.sync.data), ["syncDeletedAccounts"]);
   assert.equal(await worker.vault.getSession("acc_b"), null);
@@ -309,4 +284,45 @@ test("a clear that fails still answers, and does not block later vault work", as
   worker.sync.remove = async () => { throw new Error("sync unavailable"); };
   assert.deepEqual(await clear(worker), { ok: false, error: "sync unavailable" });
   assert.equal((await restore(worker)).ok, true);
+});
+
+// ── Message index: the worker's side of a scan ──
+const TAB = "https://claude.ai/chat/1";
+const chat = (chatId, accountId = "acc_a") => ({ accountId, chatId, serverUpdatedAt: 5, messages: ["hello there"] });
+const indexed = async (worker, accountId = "acc_a") => (await worker.messages.list(accountId)).map((c) => c.chatId);
+
+test("a scanned chat is stored for the run that is current, and only then", async () => {
+  const worker = switchable({ local: { indexingQueue: { runId: "r1" } } });
+  assert.deepEqual(await worker.send({ type: "INDEX_CHAT", runId: "r1", chat: chat("c1") }, TAB), { ok: true, stored: true });
+  assert.deepEqual(await worker.send({ type: "INDEX_CHAT", runId: "old", chat: chat("c2") }, TAB), { ok: true, stored: false });
+  delete worker.local.indexingQueue;
+  assert.deepEqual(await worker.send({ type: "INDEX_CHAT", runId: "r1", chat: chat("c3") }, TAB), { ok: true, stored: false });
+  assert.deepEqual(await indexed(worker), ["c1"]);
+});
+
+test("Turn off landing during the write takes the chat back", async () => {
+  const worker = switchable({ local: { indexingQueue: { runId: "r1" } } });
+  const put = worker.messages.put;
+  worker.messages.put = async (record) => {
+    delete worker.local.indexingQueue; // the popup: queue first, then the account's index
+    await worker.messages.deleteAccount("acc_a");
+    await put(record);
+  };
+  assert.deepEqual(await worker.send({ type: "INDEX_CHAT", runId: "r1", chat: chat("c1") }, TAB), { ok: true, stored: false });
+  assert.deepEqual(await indexed(worker), []);
+});
+
+test("a claude.ai script can list indexed chats but not their text", async () => {
+  const worker = switchable({ local: { indexingQueue: { runId: "r1" } } });
+  await worker.send({ type: "INDEX_CHAT", runId: "r1", chat: chat("c1") }, TAB);
+  const listed = await worker.send({ type: "LIST_INDEXED_CHATS", accountId: "acc_a" }, TAB);
+  assert.equal(listed.chats.length, 1);
+  assert.ok(!JSON.stringify(listed).includes("hello"));
+});
+
+test("clearing tracked data clears the message index", async () => {
+  const worker = switchable({ local: { indexingQueue: { runId: "r1" } } });
+  await worker.send({ type: "INDEX_CHAT", runId: "r1", chat: chat("c1") }, TAB);
+  assert.deepEqual(await clear(worker), { ok: true });
+  assert.deepEqual(await indexed(worker), []);
 });

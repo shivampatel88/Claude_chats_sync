@@ -14,7 +14,7 @@ const sharedGlobals = Object.fromEntries(
 );
 
 module.exports = [
-  { ignores: ["dist/**", "node_modules/**", "shared/vendor/**"] },
+  { ignores: ["dist/**", "node_modules/**"] },
   js.configs.recommended,
   {
     files: ["background/**/*.js", "content/**/*.js", "popup/**/*.js", "shared/**/*.js"],

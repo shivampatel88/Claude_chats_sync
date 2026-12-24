@@ -1,8 +1,6 @@
 "use strict";
 (() => {
-  const STORAGE_KEY_PREFIX = "searchIndex_";
   const EMBEDDING_KEY_PREFIX = "embeddingIndex_";
-  const LEGACY_STORAGE_KEY = "searchIndex";
   const LEGACY_EMBEDDING_KEY = "embeddingIndex";
   const SEMANTIC_SETTINGS_KEY = "semanticSettings";
   function encodeEmbedding(vector) {
@@ -21,26 +19,6 @@
     for (const [k, v] of Object.entries(index)) {
       if (keep(k)) all[k] = decodeEmbedding(v);
     }
-  }
-  async function getAllIndexedEntries() {
-    return new Promise((resolve) => {
-      chrome.storage.local.get(null, (items) => {
-        if (chrome.runtime.lastError) {
-          resolve({});
-          return;
-        }
-        const all = {};
-        if (items[LEGACY_STORAGE_KEY] && typeof items[LEGACY_STORAGE_KEY] === "object") {
-          Object.assign(all, items[LEGACY_STORAGE_KEY]);
-        }
-        for (const [key, value] of Object.entries(items)) {
-          if (key.startsWith(STORAGE_KEY_PREFIX) && typeof value === "object") {
-            Object.assign(all, value);
-          }
-        }
-        resolve(all);
-      });
-    });
   }
   async function getAllEmbeddings() {
     return new Promise((resolve) => {
@@ -77,78 +55,6 @@
       });
     });
   }
-  async function putChatContent(record) {
-    const accountKey = `${STORAGE_KEY_PREFIX}${record.accountId}`;
-    return new Promise((resolve, reject) => {
-      chrome.storage.local.get(accountKey, (result) => {
-        const index = result[accountKey] && typeof result[accountKey] === "object" ? result[accountKey] : {};
-        index[record.storageId] = record;
-        chrome.storage.local.set({ [accountKey]: index }, () => {
-          if (chrome.runtime.lastError) {
-            reject(new Error(chrome.runtime.lastError.message));
-            return;
-          }
-          resolve();
-        });
-      });
-    });
-  }
-  async function getChatContent(storageId) {
-    try {
-      const index = await getAllIndexedEntries();
-      return index[storageId] ?? null;
-    } catch {
-      return null;
-    }
-  }
-  async function getAllChatContentForAccount(accountId) {
-    if (!accountId || accountId === "all") {
-      const all = await getAllIndexedEntries();
-      return Object.values(all);
-    }
-    const accountKey = `${STORAGE_KEY_PREFIX}${accountId}`;
-    return new Promise((resolve) => {
-      chrome.storage.local.get([accountKey, LEGACY_STORAGE_KEY], (result) => {
-        const index = result[accountKey] && typeof result[accountKey] === "object" ? result[accountKey] : {};
-        const legacyIndex = result[LEGACY_STORAGE_KEY] && typeof result[LEGACY_STORAGE_KEY] === "object" ? result[LEGACY_STORAGE_KEY] : {};
-        const combined = { ...legacyIndex, ...index };
-        const records = Object.values(combined);
-        resolve(records.filter((record) => record.accountId === accountId));
-      });
-    });
-  }
-  async function deleteChatContentForAccount(accountId) {
-    const records = await getAllChatContentForAccount(accountId);
-    let totalDeleted = records.length;
-    const accountKey = `${STORAGE_KEY_PREFIX}${accountId}`;
-    await new Promise((resolve, reject) => {
-      chrome.storage.local.remove(accountKey, () => {
-        if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message));
-        else resolve();
-      });
-    });
-    const legacy = await new Promise((resolve) => {
-      chrome.storage.local.get(LEGACY_STORAGE_KEY, (res) => resolve(res));
-    });
-    const legacyIndex = legacy[LEGACY_STORAGE_KEY];
-    if (legacyIndex && typeof legacyIndex === "object") {
-      let legacyChanged = false;
-      for (const k of Object.keys(legacyIndex)) {
-        if (legacyIndex[k] && legacyIndex[k].accountId === accountId) {
-          delete legacyIndex[k];
-          legacyChanged = true;
-        }
-      }
-      if (legacyChanged) {
-        if (Object.keys(legacyIndex).length === 0) {
-          await chrome.storage.local.remove(LEGACY_STORAGE_KEY);
-        } else {
-          await chrome.storage.local.set({ [LEGACY_STORAGE_KEY]: legacyIndex });
-        }
-      }
-    }
-    return totalDeleted;
-  }
   async function deleteEmbeddingsForAccount(accountId) {
     const accountKey = `${EMBEDDING_KEY_PREFIX}${accountId}`;
     await new Promise((resolve, reject) => {
@@ -180,7 +86,6 @@
     }
   }
   async function pruneOrphanedIndexEntries(validStorageIds) {
-    let prunedText = 0;
     let prunedEmbeddings = 0;
     return new Promise((resolve, reject) => {
       chrome.storage.local.get(null, (items) => {
@@ -194,40 +99,6 @@
           const parts = sid.split(":");
           if (parts.length > 1) {
             chatIdToValidStorageId.set(parts[1], sid);
-          }
-        }
-        for (const [key, value] of Object.entries(items)) {
-          if ((key.startsWith(STORAGE_KEY_PREFIX) || key === LEGACY_STORAGE_KEY) && typeof value === "object") {
-            const index = value;
-            let changed = false;
-            const newIndex = { ...updates[key] || index };
-            for (const [k, record] of Object.entries(index)) {
-              if (validStorageIds.has(k)) {
-                continue;
-              }
-              const chatId = k.includes(":") ? k.split(":")[1] : record?.chatId || k;
-              const canonicalSid = chatIdToValidStorageId.get(chatId);
-              if (canonicalSid) {
-                const newAcctId = canonicalSid.split(":")[0];
-                const targetKey = `${STORAGE_KEY_PREFIX}${newAcctId}`;
-                const targetMap = targetKey === key ? newIndex : updates[targetKey] || { ...items[targetKey] || {} };
-                targetMap[canonicalSid] = {
-                  ...record,
-                  storageId: canonicalSid,
-                  accountId: newAcctId
-                };
-                if (targetKey !== key) updates[targetKey] = targetMap;
-                delete newIndex[k];
-                changed = true;
-              } else {
-                delete newIndex[k];
-                changed = true;
-                prunedText++;
-              }
-            }
-            if (changed) {
-              updates[key] = newIndex;
-            }
           }
         }
         for (const [key, value] of Object.entries(items)) {
@@ -266,10 +137,10 @@
               reject(new Error(chrome.runtime.lastError.message));
               return;
             }
-            resolve({ prunedText, prunedEmbeddings });
+            resolve({ prunedEmbeddings });
           });
         } else {
-          resolve({ prunedText, prunedEmbeddings });
+          resolve({ prunedEmbeddings });
         }
       });
     });
@@ -279,22 +150,6 @@
       chrome.storage.local.get(null, (items) => {
         const updates = {};
         const removals = [];
-        const legacyText = items[LEGACY_STORAGE_KEY];
-        if (legacyText && typeof legacyText === "object") {
-          const byAccount = {};
-          for (const [storageId, record] of Object.entries(legacyText)) {
-            const acctId = record.accountId;
-            if (!acctId) continue;
-            if (!byAccount[acctId]) byAccount[acctId] = {};
-            byAccount[acctId][storageId] = record;
-          }
-          for (const [acctId, entries] of Object.entries(byAccount)) {
-            const key = `${STORAGE_KEY_PREFIX}${acctId}`;
-            const existing = items[key] && typeof items[key] === "object" ? items[key] : {};
-            updates[key] = { ...entries, ...existing };
-          }
-          removals.push(LEGACY_STORAGE_KEY);
-        }
         const legacyEmbed = items[LEGACY_EMBEDDING_KEY];
         if (legacyEmbed && typeof legacyEmbed === "object") {
           const byAccount = {};
@@ -364,11 +219,6 @@
       });
     });
   }
-  window.putChatContent = putChatContent;
-  window.getChatContent = getChatContent;
-  window.getAllChatContentForAccount = getAllChatContentForAccount;
-  window.getAllIndexedEntries = getAllIndexedEntries;
-  window.deleteChatContentForAccount = deleteChatContentForAccount;
   window.getAllEmbeddings = getAllEmbeddings;
   window.getAllEmbeddingsForAccount = getAllEmbeddingsForAccount;
   window.putEmbedding = putEmbedding;

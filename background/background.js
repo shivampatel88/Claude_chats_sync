@@ -2,6 +2,7 @@
 
 importScripts("../shared/shared.js");
 importScripts("../shared/session-vault.js");
+importScripts("../dist/shared/message-index.js");
 
 // IMP-01: Background service worker that owns all chrome.storage.sync writes.
 // This prevents the content script and popup from racing on chunk writes when both
@@ -265,9 +266,25 @@ async function isSessionRejected(cookies) {
 const CONTENT_SCRIPT_MESSAGES = {
   "https://claude.ai": new Set([
     "COMMIT_LOCAL", "SYNC_DATA", "RESURRECT_ACCOUNT", "VAULT_CAPTURE_SESSION", "CLEAR_LOGIN_HINT", "GENERATE_EMBEDDING",
+    "INDEX_CHAT", "LIST_INDEXED_CHATS",
   ]),
   "https://accounts.google.com": new Set(["CLEAR_LOGIN_HINT"]),
 };
+
+self.cctMessages.migrateFromLocalStorage().catch((err) => bgWarn("Moving the old search index failed:", err));
+
+// Stores a scanned chat, unless its scan was cancelled. The popup cancels one by removing
+// the queue and then deleting the account's index, so look again after writing: a write
+// that landed after that delete is taken back. Resolves to whether the scan goes on.
+async function indexChat({ runId, chat }) {
+  const storedQueue = async () => (await chrome.storage.local.get("indexingQueue")).indexingQueue;
+  const before = await storedQueue();
+  if (!before || before.runId !== runId) return false;
+  await self.cctMessages.put(chat);
+  const after = await storedQueue();
+  if (!after) await self.cctMessages.deleteChat(`${chat.accountId}:${chat.chatId}`);
+  return Boolean(after && after.runId === runId);
+}
 
 function isAllowedSender(message, sender) {
   if (!sender || sender.id !== chrome.runtime.id || !sender.url) return false;
@@ -290,6 +307,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
+  // INDEX_CHAT, LIST_INDEXED_CHATS: message search, for the claude.ai tab running a scan.
+  // It can add chats and see which ones are indexed, but not read their text.
+  if (message.type === "INDEX_CHAT" || message.type === "LIST_INDEXED_CHATS") {
+    const work = message.type === "INDEX_CHAT"
+      ? indexChat(message).then((stored) => ({ ok: true, stored }))
+      : self.cctMessages.list(message.accountId).then((chats) => ({ ok: true, chats }));
+    work.then(sendResponse, (err) => sendResponse({ ok: false, error: err && err.message ? err.message : String(err) }));
+    return true;
+  }
+
   // CLEAR_TRACKED_DATA: the popup's "Clear tracked data". Each part goes through the
   // writer that owns it, so no write already in flight can land after the clear. The
   // vault lock is held throughout: a running VAULT_SYNC_ACCOUNT finishes (and writes its
@@ -300,6 +327,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const localCleared = localWriteMutex.then(clearLocal, clearLocal);
       localWriteMutex = localCleared.catch(() => {});
       await localCleared;
+      await self.cctMessages.clear();
 
       const syncCleared = await new Promise((resolve) => {
         syncQueue.push({ clear: true, resolve });

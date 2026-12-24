@@ -46,7 +46,7 @@ function chatLink(chatId, title) {
 // Loads one claude.ai tab. `server.who` is the account its cookies are logged in as.
 async function openTab({ local = {}, server = {}, elements = [], links = [] } = {}) {
   const store = clone(local);
-  const env = { store, timers: [], clock: 0, fetched: [], onSet: null };
+  const env = { store, indexed: new Map(), timers: [], clock: 0, fetched: [], onSet: null };
   Object.assign(server, { who: "A", chats: { A: [], B: [] }, accountOk: true, ...server });
 
   const listeners = [];
@@ -128,14 +128,22 @@ async function openTab({ local = {}, server = {}, elements = [], links = [] } = 
       if (!chatId) return reply(200, server.chats[server.who].slice(Number(searchParams.get("offset"))));
       env.fetched.push(chatId);
       if (server.beforeContent) await server.beforeContent(chatId);
-      return server.contentStatus ? reply(server.contentStatus) : reply(200, { chat_messages: [{ sender: "human", text: `about ${chatId}` }] });
+      return server.contentStatus ? reply(server.contentStatus) : reply(200, { chat_messages: server.messages || [{ sender: "human", text: `about ${chatId}` }] });
     },
     chrome: {
       runtime: {
         id: "ext",
         onMessage: { addListener() {} },
-        // The background worker's COMMIT_LOCAL.
-        async sendMessage({ type, change }) {
+        // The background worker's side; its real INDEX_CHAT is tested in session-vault.test.js.
+        async sendMessage({ type, change, runId, chat, accountId }) {
+          if (type === "INDEX_CHAT") {
+            const stored = Boolean(store.indexingQueue && store.indexingQueue.runId === runId);
+            if (stored) env.indexed.set(`${chat.accountId}:${chat.chatId}`, clone(chat));
+            return { ok: true, stored };
+          }
+          if (type === "LIST_INDEXED_CHATS") {
+            return { ok: true, chats: [...env.indexed.values()].filter((c) => c.accountId === accountId) };
+          }
           if (type !== "COMMIT_LOCAL") return { ok: true };
           const before = clone(store);
           Object.assign(store, clone(change.set || {}));
@@ -182,17 +190,15 @@ async function openTab({ local = {}, server = {}, elements = [], links = [] } = 
     await env.runTimers(1200);
   };
   env.pendingSteps = () => env.timers.filter((timer) => timer && (timer.delay === 0 || timer.delay === 2500)).length;
-  env.texts = (accountId = ACC_A) => Object.keys(store[`searchIndex_${accountId}`] || {});
+  env.texts = (accountId = ACC_A) => [...env.indexed.keys()].filter((id) => id.startsWith(`${accountId}:`));
   // The popup's Turn Off: the queue first, then the account's text and embeddings.
   env.turnOff = async () => {
     await area.remove(["indexingQueue"]);
-    await area.remove([`searchIndex_${ACC_A}`]);
+    for (const id of env.texts()) env.indexed.delete(id);
     await area.remove([`embeddingIndex_${ACC_A}`]);
   };
   return env;
 }
-
-const oldRecord = { [`${ACC_A}:old`]: { storageId: `${ACC_A}:old`, accountId: ACC_A, chatId: "old", firstMessage: "x", lastMessage: "x", indexedAt: 1, serverUpdatedAt: 1 } };
 
 function assertStopped(tab) {
   assert.equal(tab.store.indexingQueue, undefined, "the queue is back");
@@ -213,10 +219,30 @@ test("an uncancelled scan indexes every chat and completes", async () => {
   assert.equal(tab.store.indexingQueue.status, "complete");
 });
 
+test("a scan sends every message to the index, and a short extract to Gemini", async () => {
+  const long = "x".repeat(3000);
+  const tab = await openTab({ server: { messages: [
+    { sender: "human", text: `first ${long}` },
+    { sender: "assistant", content: [{ type: "text", text: "the middle answer" }, { type: "tool_use", input: {} }] },
+    { sender: "human", text: "  " },
+    { sender: "assistant", text: `last ${long}` },
+  ] } });
+  let embedded;
+  tab.window.generateEmbedding = async (text) => { embedded = text; return [1]; };
+  await tab.queue.start(ACC_A, ORG_A, ["c1"], { c1: 7 }, "key");
+  await settle();
+  await tab.runTimers(0);
+  const chat = tab.indexed.get(`${ACC_A}:c1`);
+  assert.equal(chat.serverUpdatedAt, 7);
+  assert.deepEqual(chat.messages.map((m) => m.slice(0, 17)), [`first ${"x".repeat(11)}`, "the middle answer", `last ${"x".repeat(12)}`]);
+  assert.ok(embedded.startsWith("first x") && embedded.includes(" last x") && embedded.length <= 2001, `${embedded.length} characters`);
+  assert.ok(!embedded.includes("middle"));
+});
+
 test("Turn Off during a chat fetch stops the scan and leaves nothing behind", async () => {
   const gate = deferred();
   const tab = await openTab({ server: { beforeContent: () => gate.promise } });
-  tab.store[`searchIndex_${ACC_A}`] = clone(oldRecord);
+  tab.indexed.set(`${ACC_A}:old`, { accountId: ACC_A, chatId: "old", messages: ["x"] });
   await tab.queue.start(ACC_A, ORG_A, ["c1", "c2"]);
   await settle();
   await tab.runTimers(0);
@@ -277,22 +303,6 @@ test("Turn Off during the 403 organization check stops the scan", async () => {
   await settle();
   assertStopped(tab);
   assert.ok(!tab.timers.some((timer) => timer && timer.delay === 5 * 60 * 1000), "a retry is scheduled");
-});
-
-test("Turn Off landing inside the index write doesn't bring the old index back", async () => {
-  const tab = await openTab();
-  tab.store[`searchIndex_${ACC_A}`] = clone(oldRecord);
-  await tab.queue.start(ACC_A, ORG_A, ["c1", "c2"]);
-  await settle();
-  // The write has read the index; the popup's whole deletion lands before it is stored.
-  tab.onSet = (values) => {
-    if (!values[`searchIndex_${ACC_A}`]) return;
-    tab.onSet = null;
-    tab.turnOff();
-    for (const key of [`searchIndex_${ACC_A}`, `embeddingIndex_${ACC_A}`]) delete tab.store[key];
-  };
-  await tab.runTimers(0);
-  assertStopped(tab);
 });
 
 test("Turn Off landing just before the step's save doesn't bring the queue back", async () => {

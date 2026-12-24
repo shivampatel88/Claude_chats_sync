@@ -1,4 +1,4 @@
-import type { ChatContentRecord } from '../shared/search-storage';
+import type { IndexedChat } from '../shared/message-index';
 
 // From shared/shared.js, loaded before this script in the same content-script world.
 declare function accountIdForOrg(orgId: string): string;
@@ -49,11 +49,6 @@ interface CctInternal {
 declare global {
   interface Window {
     __cctInternal?: CctInternal;
-    putChatContent?: (record: ChatContentRecord) => Promise<void>;
-    getChatContent?: (storageId: string) => Promise<ChatContentRecord | null>;
-    getAllIndexedEntries?: () => Promise<Record<string, ChatContentRecord>>;
-    getAllChatContentForAccount?: (accountId: string) => Promise<ChatContentRecord[]>;
-    deleteChatContentForAccount?: (accountId: string) => Promise<number>;
     deleteEmbeddingsForAccount?: (accountId: string) => Promise<void>;
     // Phase B
     putEmbedding?: (storageId: string, vector: number[]) => Promise<void>;
@@ -104,12 +99,22 @@ function extractTextFromMessage(message: ChatMessage): string {
   return '';
 }
 
+// The message index belongs to the service worker (see message-index.ts).
+async function askWorker<T>(message: object): Promise<T> {
+  const response = await chrome.runtime.sendMessage(message);
+  if (!response || !response.ok) throw new Error(response?.error || 'No answer from the service worker');
+  return response as T;
+}
+
+// Keeps a chat full of pasted files from dominating the index. ~150,000 words.
+const MAX_CHAT_CHARS = 1_000_000;
+
 // ─── 2. fetchChatContent ─────────────────────────────────────────────
 
 export async function fetchChatContent(
   orgId: string,
   chatId: string,
-): Promise<{ firstMessage: string; lastMessage: string } | null> {
+): Promise<{ messages: string[]; extract: string } | null> {
   cctLog(`Fetching chat content for ${chatId}...`);
   try {
     const res = await fetch(
@@ -139,14 +144,22 @@ export async function fetchChatContent(
     const firstMsg = firstHumanMsg ?? messages[0];
     const lastMsg = messages[messages.length - 1];
 
-    let firstText = extractTextFromMessage(firstMsg).trim();
-    let lastText = extractTextFromMessage(lastMsg).trim();
+    // What semantic search embeds: where the chat started and where it ended up.
+    const extract = [...new Set([firstMsg, lastMsg])]
+      .map((message) => extractTextFromMessage(message).trim().slice(0, 1000))
+      .join(' ')
+      .trim();
 
-    if (firstText.length > 2000) firstText = firstText.slice(0, 2000);
-    if (lastText.length > 2000) lastText = lastText.slice(0, 2000);
+    let room = MAX_CHAT_CHARS;
+    const texts: string[] = [];
+    for (const message of messages) {
+      const text = extractTextFromMessage(message).trim().slice(0, room);
+      if (text) texts.push(text);
+      room -= text.length;
+    }
 
     cctLog(`Successfully fetched chat content for ${chatId}`);
-    return { firstMessage: firstText, lastMessage: lastText };
+    return { messages: texts, extract };
   } catch (err) {
     if (err instanceof RateLimitError) throw err;
     cctWarn(`Error fetching chat ${chatId}:`, err);
@@ -212,15 +225,14 @@ export class IndexingQueue {
     return true;
   }
 
-  // Called after each index write, for a cancellation that landed during it. The popup
-  // removes the queue and then the account's index, but a write rewrites the whole index
-  // as it read it, so it can bring back every record: delete them all again. If another
-  // run is stored instead, nobody turned this account off and the record can stay.
+  // Called after each embedding write, for a cancellation that landed during it. The popup
+  // removes the queue and then the account's embeddings, but a write rewrites them all as
+  // it read them, so it can bring back every one: delete them again. If another run is
+  // stored instead, nobody turned this account off and the embedding can stay.
   private async undoWriteIfCancelled(state: QueueState): Promise<boolean> {
     // Not loadState(): it reports a failed read as a missing queue.
     const stored = (await chrome.storage.local.get([this.key]))[this.key] as QueueState | undefined;
     if (stored) return stored.runId !== state.runId;
-    await window.deleteChatContentForAccount?.(state.accountId);
     await window.deleteEmbeddingsForAccount?.(state.accountId);
     return true;
   }
@@ -456,22 +468,14 @@ export class IndexingQueue {
           // This avoids calling fetchRecentChats() on every chat fetch cycle.
           const serverUpdatedAt = state.updatedAtMap[chatId] ?? 0;
 
-          const { putChatContent, generateEmbedding, putEmbedding } = window;
+          const { generateEmbedding, putEmbedding } = window;
 
-          if (putChatContent) {
-            await putChatContent({
-              storageId,
-              accountId: state.accountId,
-              chatId,
-              firstMessage: content.firstMessage,
-              lastMessage: content.lastMessage,
-              indexedAt: Date.now(),
-              serverUpdatedAt,
-            });
-            if (await this.undoWriteIfCancelled(state)) return;
-          } else {
-            cctWarn('putChatContent not available on window');
-          }
+          const { stored } = await askWorker<{ stored: boolean }>({
+            type: 'INDEX_CHAT',
+            runId: state.runId,
+            chat: { accountId: state.accountId, chatId, serverUpdatedAt, messages: content.messages },
+          });
+          if (!stored) return; // the run was cancelled
           state.doneChatIds.push(chatId);
 
           // ── Phase B: generate and store embedding ──────────────────
@@ -483,8 +487,7 @@ export class IndexingQueue {
             putEmbedding
           ) {
             try {
-              // Concatenate first + last message, capped at 2000 chars total
-              const embedText = (content.firstMessage + ' ' + content.lastMessage).trim().slice(0, 2000);
+              const embedText = content.extract;
               if (embedText.length > 0) {
                 cctLog(`Generating embedding for ${chatId}...`);
                 const vector = await generateEmbedding(embedText, this.semanticApiKey);
@@ -650,15 +653,8 @@ export async function indexAccount(accountId: string, orgId: string, apiKey?: st
   // the ones in the sidebar.
   await internalBridge.trackMissingChats?.(recentChats, targetAccountId);
 
-  let indexedRecords: ChatContentRecord[] = [];
-  if (window.getAllChatContentForAccount) {
-    indexedRecords = await window.getAllChatContentForAccount(targetAccountId);
-  }
-
-  const indexedMap = new Map<string, ChatContentRecord>();
-  for (const record of indexedRecords) {
-    indexedMap.set(record.chatId, record);
-  }
+  const { chats: indexed } = await askWorker<{ chats: IndexedChat[] }>({ type: 'LIST_INDEXED_CHATS', accountId: targetAccountId });
+  const indexedMap = new Map(indexed.map((chat) => [chat.chatId, chat]));
 
   // Load existing embeddings so we can detect chats already indexed but missing embeddings
   const existingEmbeddings = window.getAllEmbeddings
@@ -674,8 +670,7 @@ export async function indexAccount(accountId: string, orgId: string, apiKey?: st
     updatedAtMap[chat.chatId] = serverTime;
     const existing = indexedMap.get(chat.chatId);
     const storageId = `${targetAccountId}:${chat.chatId}`;
-    const hasEmbeddableContent = !existing || Boolean(((existing.firstMessage || '') + ' ' + (existing.lastMessage || '')).trim());
-    const needsEmbedding = !!effectiveApiKey && !existingEmbeddings[storageId] && hasEmbeddableContent;
+    const needsEmbedding = !!effectiveApiKey && !existingEmbeddings[storageId] && !existing?.isEmpty;
     const isUpToDate = existing && existing.serverUpdatedAt > 0 && existing.serverUpdatedAt === serverTime;
     if (isUpToDate && !needsEmbedding) {
       // Already indexed and up to date and embedding present (if semantic enabled)

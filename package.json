@@ -9,13 +9,15 @@
     "check:version": "node scripts/check-version.js",
     "test": "node --test \"tests/unit/*.test.js\"",
     "test:e2e": "node tests/e2e/extension.test.js",
-    "screenshots": "node scripts/screenshots.js"
+    "screenshots": "node scripts/screenshots.js",
+    "benchmark": "node scripts/benchmark-search.js"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.5",
     "@types/chrome": "^0.2.0",
     "esbuild": "^0.28.1",
     "eslint": "^9.39.5",
+    "fake-indexeddb": "^6.2.9",
     "globals": "^17.13.0",
     "typescript": "^5.9.3"
   }
